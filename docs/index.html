@@ -17,7 +17,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "hermes-i386",
-    "description": "Provisioning kit to run hermes-agent on i386 (32-bit x86) Linux — Debian (glibc) and Alpine (musl), shipping a purpose-built static Node 22.22 for i386.",
+    "description": "Provisioning kit to run hermes-agent on i386 (32-bit x86) Linux — Debian (glibc) and Alpine (musl), shipping a purpose-built glibc-linked Node 22.22 for i386.",
     "codeRepository": "https://github.com/Va55/hermes-i386",
     "url": "https://va55.github.io/hermes-i386/",
     "operatingSystem": "Linux",
@@ -53,7 +53,7 @@
   <h2>What you end up with</h2>
   <ul>
     <li><code>~/node22/</code> — Node 22.22.0, ia32, glibc (Debian; Alpine uses its own musl Node)</li>
-    <li><code>/usr/local/bin/{node,npm,npx,corepack}</code> — wired in, apt's left untouched (checksum-verified install)</li>
+    <li><code>~/node22/</code> plus optional root links in <code>/usr/local/bin</code> (opt-in; apt's binaries untouched)</li>
     <li>The mandatory <strong>V8 heap-clamp patch</strong> (ia32 can't reserve a multi-GB heap in a 4 GB address space)</li>
     <li>A prebuilt <strong>TUI bundle</strong> — no npm/pnpm is run on the i386 target</li>
     <li>libheif 1.23.x for pillow-heif: the distro package on trixie / Alpine 3.25, a cached i386 build in <strong>LIGHT mode</strong> on bookworm (no i686 wheels exist)</li>

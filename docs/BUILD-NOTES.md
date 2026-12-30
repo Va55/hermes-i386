@@ -2,16 +2,14 @@
 
 ## Where and how long
 
-Built on an 8-core / 31 GB RAM Debian 13 amd64 host, inside a **bookworm i386
-chroot**, so the output's GLIBC symbol ceiling is 2.34 and it therefore runs on
-bookworm (glibc 2.36) and newer.
+Built inside a **bookworm i386 chroot**, so the output's GLIBC symbol ceiling is
+2.34 and it therefore runs on bookworm (glibc 2.36) and newer.
 
-| | Node 20.20.2 | Node 22.22.0 |
-|---|---|---|
-| Real time | ~38 min | **63 min 19 s** |
-| CPU time | — | 457 min 32 s (across 8 cores) |
-| Objects | 3772 | 4171 |
-| Errors | 0 | 0 |
+| Host | Node | Real time | CPU time | Notes |
+|---|---|---|---|---|
+| 8-core / 31 GB Debian 13 amd64 | 20.20.2 | ~38 min | — | earlier build |
+| 8-core / 31 GB Debian 13 amd64 | 22.22.0 | **63 min 19 s** | 457 min 32 s | original `dist/` build |
+| 24-core / 30 GB Debian 13 amd64 (`zen2`) | 22.22.0 | **9 min 49 s** | 209 min 39 s | rebuilt with GPG + private-mount-ns build script |
 
 Do **not** attempt this on the i386 target itself — a Core Duo is roughly 30-50x
 slower than the builder used here.
@@ -38,7 +36,7 @@ apt-get install -y debootstrap
 
 debootstrap --arch=i386 --variant=minbase \
   --include=build-essential,python3,git,curl,ca-certificates,xz-utils,wget,pkg-config,file,binutils \
-  bookworm /srv/i386-bookworm http://deb.debian.org/debian
+  bookworm /srv/i386-bookworm https://deb.debian.org/debian
 
 for m in proc sys dev dev/pts; do
   mountpoint -q /srv/i386-bookworm/$m || mount --bind /$m /srv/i386-bookworm/$m
@@ -48,11 +46,13 @@ cp /etc/resolv.conf /srv/i386-bookworm/etc/resolv.conf
 chroot /srv/i386-bookworm /bin/bash -c '
   set -e
   cd /root
-  curl -sLO https://nodejs.org/dist/v22.22.0/node-v22.22.0.tar.xz
+  curl -fsSLO https://nodejs.org/dist/v22.22.0/node-v22.22.0.tar.xz
+  curl -fsSLO https://nodejs.org/dist/v22.22.0/SHASUMS256.txt
+  grep " node-v22.22.0.tar.xz$" SHASUMS256.txt | sha256sum -c -
   tar xf node-v22.22.0.tar.xz
   cd node-v22.22.0
   export CFLAGS="-msse2" CXXFLAGS="-msse2"       # fix (b)
-  ./configure --dest-cpu=ia32 --openssl-no-asm \  # fix (a)
+  ./configure --dest-cpu=ia32 --openssl-no-asm \
               --prefix=/opt/node22
   make -j$(nproc)
 '
@@ -66,14 +66,28 @@ chroot /srv/i386-bookworm /bin/bash -c '
   S=/root/node-v22.22.0; P=/opt/node22
   mkdir -p $P/bin $P/lib/node_modules
   cp $S/out/Release/node $P/bin/node && strip $P/bin/node
+  cp $S/LICENSE $P/LICENSE
   cp -r $S/deps/npm $P/lib/node_modules/npm
   ln -sf ../lib/node_modules/npm/bin/npm-cli.js $P/bin/npm
   ln -sf ../lib/node_modules/npm/bin/npx-cli.js $P/bin/npx
-  cd /opt && tar czf /tmp/node22-i386.tar.gz node22
+  cd /opt && tar czf /tmp/node22.22.0-i386.tar.gz node22
 '
 ```
 
-`scripts/build-node-i386.sh` does exactly this, parameterised by version.
+`scripts/build-node-i386.sh` does exactly this, parameterised by version. For
+Node 22.22.0 the source tarball hash is pinned in the script (and verified after
+download); all versions also verify `SHASUMS256.txt.sig` with the vendored
+Node.js release keys in `keys/nodejs-release-keys/` before trusting
+`SHASUMS256.txt`. The output is named `<CHROOT>/tmp/node<VERSION>-i386.tar.gz`;
+`make build-node` copies it to `dist/` and regenerates `SHA256SUMS`.
+
+The build runs in a private mount namespace (via `unshare --mount` when
+available): the chroot gets a minimal tmpfs `/dev` with only null/zero/full/
+random/urandom/tty/pts (no host block devices), a fresh read-only `/proc`, and a
+read-only `/sys`; mounts are cleaned up on exit or namespace teardown. Node's
+`SHASUMS256.txt.sig` is verified with the vendored Node.js release keys in
+`keys/nodejs-release-keys/` (from `nodejs/release-keys` commit `aa9c60e0`), and
+the Node 22.22.0 source archive hash is also pinned in the script.
 
 ## Gotchas encountered
 
@@ -94,6 +108,6 @@ chroot /srv/i386-bookworm /bin/bash -c '
 
 | File | Size | Notes |
 |---|---|---|
-| `node22.22.0-i386.tar.gz` | ~43 MB | node + npm + npx + corepack, stripped |
+| `node22.22.0-i386.tar.gz` | ~42 MB | node + npm + npx + corepack + LICENSE, stripped |
 | Node 22 unstripped | 118 MB | |
 | Node 22 stripped | 103 MB | |

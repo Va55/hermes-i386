@@ -1,0 +1,40 @@
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/pages.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-gh-pages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync docs/ to gh-pages
+        run: |
+          set -e
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages
+            git worktree add --detach ../pages origin/gh-pages
+          else
+            mkdir -p ../pages
+            git worktree add --detach ../pages
+            ( cd ../pages && git checkout --orphan gh-pages && git rm -rf . >/dev/null 2>&1 || true )
+          fi
+          cp docs/index.html docs/sitemap.xml docs/robots.txt docs/.nojekyll \
+             docs/FINDINGS.md docs/BUILD-NOTES.md ../pages/
+          cd ../pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "gh-pages already up to date"
+            exit 0
+          fi
+          git commit -m "docs: sync from main ${GITHUB_SHA}"
+          git push origin HEAD:gh-pages

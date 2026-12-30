@@ -44,6 +44,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+while [ "${#PREFIX}" -gt 1 ] && [ "${PREFIX%/}" != "$PREFIX" ]; do PREFIX="${PREFIX%/}"; done
+while [ "${#SRC}" -gt 1 ] && [ "${SRC%/}" != "$SRC" ]; do SRC="${SRC%/}"; done
+hi_require_i386_host || hi_die "host is not 32-bit x86 (set HERMES_I386_ALLOW_NON_I386=1 to override)"
+hi_validate_destructive_path "$PREFIX" PREFIX || hi_die "refusing unsafe PREFIX '$PREFIX'"
+hi_validate_destructive_path "$SRC" HERMES_SRC || hi_die "refusing unsafe HERMES_SRC '$SRC'"
+
 # locate the artifact if not given
 if [ -z "$TARBALL" ]; then
     for c in "$ROOT/dist"/node*-i386.tar.gz "$ROOT/dist"/node2*.tar.gz; do
@@ -64,7 +70,9 @@ printf '  artifact    : %s\n' "${TARBALL:-(none)}"
 # --- 0. artifact checksums ---------------------------------------------------
 if [ -f "$ROOT/dist/SHA256SUMS" ]; then
     step "0/3 artifact checksums"
-    ( cd "$ROOT/dist" && sha256sum -c SHA256SUMS ) || die "dist/SHA256SUMS verification failed"
+    hi_verify_dist "$ROOT/dist" || die "dist/SHA256SUMS verification failed"
+else
+    die "missing $ROOT/dist/SHA256SUMS — refusing to install unverified artifacts"
 fi
 
 # --- 1. node ----------------------------------------------------------------
@@ -108,7 +116,7 @@ fi
 printf '\n\033[1m>>> done\033[0m\n'
 if [ "$rc" -eq 0 ]; then
     cat <<EOF
-  Launch:   hermes --tui        (or ~/hermes-tui)
+  Launch:   ~/hermes-tui        (or add the venv bin to PATH and run: hermes --tui)
   Expect ~25 s to the first prompt on a slow CPU while the tool-registry
   capability probes run; the banner shows '0 tools · 0 skills' until they
   finish, then updates to the real counts.

@@ -19,6 +19,11 @@ The scripts auto-detect the distro/libc and adapt accordingly.
 > 26 and Alpine 3.23/3.24 ship Node 24 — both satisfy the pinned
 > `engines.node "^22.22.0 || ^24.11.0 || >=26.0.0"`. No npm is needed on the
 > target at all: the TUI ships as a prebuilt bundle.
+>
+> **Python ceiling on Alpine 3.25.** The pinned hermes-agent
+> `requires-python = ">=3.11,<3.14"`; Alpine 3.25's default Python is 3.14, so
+> `provision-hermes-i386.sh` now refuses it with a clear message. Use Alpine
+> 3.23 (Python 3.12) or provide a Python 3.11–3.13 interpreter for the kit.
 
 ---
 
@@ -65,10 +70,13 @@ docs/      the constraints we hit and why the workarounds exist
 | `make node` | install the prebuilt Node for i386 (Debian/glibc; skipped on musl) |
 | `make provision` | venv, deps from pinned pyproject, heap patch, TUI bundle, launcher, config |
 | `make verify` | check the installation (non-zero exit on failure) |
-| `make build-node` | rebuild Node from source (needs root, ~63 min on 8 cores) |
+| `make build-node` | rebuild Node from source (needs root; ~63 min on 8 cores, ~10 min on 24 cores), copy to `dist/`, update `SHA256SUMS` |
+| `make build-tui` | rebuild `dist/ui-tui-entry.js` from the pinned ref, production/minified, update `SHA256SUMS` |
+| `make sign-checksum` | GPG-sign `dist/SHA256SUMS` → `dist/SHA256SUMS.sig` |
+| `make check` | local CI gate: syntax, shellcheck, checksum, semver, help smoke tests |
 | `make test-install` | self-test: install Node into a throwaway prefix (no system links) |
 | `make pull` | update this checkout from origin |
-| `make clean` | remove the installed Node prefix and its `/usr/local/bin` links |
+| `make clean` | remove the installed Node prefix, its `/usr/local/bin` links, kit-generated launcher and `/usr/local/bin/hermes` link |
 
 | Script | Does |
 |---|---|
@@ -80,6 +88,8 @@ docs/      the constraints we hit and why the workarounds exist
 | `scripts/build-node-i386.sh` | rebuild Node from source in a bookworm i386 chroot |
 | `scripts/setup-git-access.sh` | record the git host key + create/authorize a client key |
 | `scripts/install-pillow-heif-i386.sh` | libheif + pillow-heif for HEIC decoding |
+| `scripts/build-tui-bundle.sh` | rebuild the production/minified TUI bundle (or dev bundle) |
+| `scripts/sign-dist.sh` | detach-sign `dist/SHA256SUMS` with GPG |
 
 ---
 
@@ -98,7 +108,7 @@ On Alpine, install the toolchain + system node first (the script prints the exac
 ```sh
 sudo apk add --no-cache python3 python3-dev build-base linux-headers \
      openssl-dev libffi-dev zlib-dev libjpeg-turbo-dev tiff-dev freetype-dev \
-     cmake pkgconf git curl ca-certificates libde265-dev libheif-dev \
+     cmake pkgconf git curl ca-certificates patch libde265-dev libheif-dev \
      nodejs rust cargo
 make all          # node step is skipped on musl; system node is used
 ```
@@ -131,6 +141,14 @@ It exits non-zero on hard failures, so it is safe to use as a gate.
 
 ### Requirements
 
+- A real 32-bit x86 host (`i386`/`i686`, `getconf LONG_BIT=32`). The scripts
+  refuse to run on amd64/other hosts unless `HERMES_I386_ALLOW_NON_I386=1` is set.
+  `patch` is required for the mandatory heap clamp.
+- Python `>=3.11,<3.14` (the pinned pyproject's `requires-python`). Hashed
+  dependencies for i386 are in `dist/requirements.lock` (used automatically when
+  present, with `pip --require-hashes`).
+- The prebuilt Node/libheif are built with SSE2 enabled, so the CPU must support SSE2
+  (any Pentium 4 / Core / later x86; not Geode/Pentium III).
 - ~2.5 GB free disk on the target (`HERMES_MIN_FREE_MB` overrides; the check runs
   before cloning). A shallow checkout is ~300 MB; the C/Rust wheels compile from
   source and pip downloads a Rust toolchain into `~/.cache/puccinialin` (~0.9 GB).
@@ -146,19 +164,32 @@ target, or you do not trust the prebuilt binary), see
 
 ## What the target machine ends up with
 
-- `~/node22/` — Node 22.22.0, ia32, glibc (Debian only)
-- `/usr/local/bin/{node,npm,npx,corepack}` → `~/node22/bin/*`
-  (apt's `node`/`npm` are left untouched at `/usr/bin`)
+- `~/node22/` — Node 22.22.0, ia32, glibc (Debian only), including its `LICENSE`
+- PATH: add `~/node22/bin` to your shell profile. Root-linking into
+  `/usr/local/bin/{node,npm,npx,corepack}` is **opt-in** (`--link` for
+  `install-node-i386.sh`, or `HERMES_I386_ALLOW_SUDO_LINK=1`) because those
+  links point into a user-writable prefix. Apt's node/npm are left untouched.
+- System-wide alternative: `sudo bash scripts/install-node-i386.sh --system`
+  installs root-owned Node into `/opt/node22` and links `/usr/local/bin/*`
+  (no user-writable symlink target). For a root-owned hermes install, run
+  `sudo HERMES_SRC=/opt/hermes-agent HERMES_HOME=/etc/hermes \
+  HERMES_LAUNCHER=/usr/local/bin/hermes-tui HERMES_I386_ALLOW_SUDO_LINK=1 \
+  bash scripts/provision-hermes-i386.sh` (no user-writable venv is exposed via
+  `/usr/local/bin`).
 - `~/hermes-agent/` — hermes-agent **v2026.9.24** checkout with a venv at `venv/`
 - `hermes_cli/tui_dist/entry.js` — the prebuilt TUI bundle (no npm install needed)
 - `~/hermes-tui` — launcher that pins `HERMES_NODE` and the 32-bit heap clamp
-- `~/.hermes/` — config directory
+- `/usr/local/bin/hermes` is opt-in for the same reason
+  (`HERMES_I386_ALLOW_SUDO_LINK=1`); otherwise use `~/hermes-tui` or add the
+  venv's `bin` to PATH
+- `~/.hermes/` — config directory (`.env` and `config.yaml` chmod 600)
 
 ---
 
 ## The things that are non-obvious
 
-1. **The upstream ref is pinned to `v2026.9.24`.** It is the last release with
+1. **The upstream ref is pinned to `v2026.9.24`** (commit `f97608f1`) and the
+   checkout HEAD is verified against that commit. It is the last release with
    i386 support: `hermes_cli/pm/store.py:current_target()` only knows
    arm64/x64 in later versions and raises
    `RuntimeError: unsupported architecture: i686` when the TUI starts; later
@@ -172,9 +203,13 @@ target, or you do not trust the prebuilt binary), see
    32-bit interpreters (`sys.maxsize < 2 ** 32`).
 
 3. **The TUI is a prebuilt JS bundle.** `dist/ui-tui-entry.js` (built from the
-   pinned ref with `npm run build` on an amd64 host) is installed to
-   `hermes_cli/tui_dist/entry.js`, which `main_tui_launch.py` prefers before any
-   npm/esbuild path. So the i386 target needs **no npm/pnpm at all**.
+   pinned ref with `NODE_ENV=production` defined for esbuild and minify enabled;
+   ~1.3 MB instead of ~3.8 MB) is installed to `hermes_cli/tui_dist/entry.js`,
+   which `main_tui_launch.py` prefers before any npm/esbuild path. So the i386
+   target needs **no npm/pnpm at all**. `make build-tui` reproduces it;
+   `TUI_BUNDLE_MODE=development make build-tui` produces an unminified
+   development bundle (`dist/ui-tui-entry.dev.js`), installed with
+   `HERMES_TUI_DEV=1`.
 
 4. **Dependencies are generated from the pinned checkout's `pyproject.toml`**
    (markers evaluated as if on Python 3.14 on this platform). No hand-maintained
@@ -188,9 +223,21 @@ target, or you do not trust the prebuilt binary), see
      (glibc, i386) is installed to `/usr/local` and pillow-heif is compiled with
      an rpath so the loader picks it over the system copy.
 
-6. **Artifacts are checksum-gated.** `make checksum` / `provision-all.sh` verify
-   `dist/SHA256SUMS`, and `install-node-i386.sh` / `install-pillow-heif-i386.sh`
-   verify the file they install before extracting it.
+6. **Artifacts are checksum-gated (fail-closed).** `make checksum` /
+   `provision-all.sh` verify `dist/SHA256SUMS` and reject unlisted artifacts;
+   `install-node-i386.sh` / `install-pillow-heif-i386.sh` refuse to install a
+   file with a missing/mismatched checksum (override only with the explicit
+   `--no-checksum` flag). `make sign-checksum` creates `dist/SHA256SUMS.sig`
+   and, when present, it is verified with gpg; set
+   `HERMES_I386_REQUIRE_SIGNED_DIST=1` to require a signature. Optional hashed
+   Python installs are supported through `HERMES_REQUIREMENTS_LOCK=<lockfile>`
+   (or `dist/requirements.lock`, consumed with `pip --require-hashes`).
+
+7. **Licences travel with the binaries.** `dist/node22.22.0-i386.tar.gz` now
+   includes Node's full `LICENSE`; `dist/libheif-1.23.0-i386.tar.gz` includes
+   libheif/de265 `COPYING`, a `SOURCE-OFFER.txt` and the libheif source archive
+   under `SOURCES/`; `dist/NOTICE-ui-tui.txt` carries the hermes-agent and
+   bundled npm package licence notices for the TUI bundle.
 
 ---
 

@@ -34,6 +34,14 @@ echo "  platform: ${DISTRO} / ${LIBC}"
 echo "  src:      $SRC"
 echo "  prefix:   $PREFIX"
 
+# --- host -------------------------------------------------------------------
+sec "host"
+if hi_require_i386_host; then
+    ok "host architecture: $(uname -m 2>/dev/null || echo unknown) (32-bit x86)"
+else
+    bad "host architecture is not 32-bit x86 (set HERMES_I386_ALLOW_NON_I386=1 to override)"
+fi
+
 # --- node -------------------------------------------------------------------
 sec "node"
 NODE_BIN="$PREFIX/bin/node"
@@ -140,8 +148,17 @@ else
 fi
 
 if [ -x "$VENV/bin/hermes" ]; then
-    HV="$("$VENV/bin/hermes" --version 2>&1 | head -1)"
-    [ -n "$HV" ] && ok "hermes: $HV" || warn "hermes --version produced no output"
+    HV_OUT="$("$VENV/bin/hermes" --version 2>&1)"; HV_RC=$?
+    HV="$(printf '%s\n' "$HV_OUT" | head -1)"
+    if [ "$HV_RC" -ne 0 ]; then
+        bad "hermes --version failed (exit $HV_RC): ${HV:-no output}"
+    elif [ -z "$HV" ]; then
+        warn "hermes --version produced no output"
+    elif printf '%s' "$HV_OUT" | grep -qiE 'traceback|error'; then
+        bad "hermes --version reported an error: $HV"
+    else
+        ok "hermes: $HV"
+    fi
 elif [ -x "$VENV/bin/python" ]; then
     HV="$("$VENV/bin/python" -c 'import hermes_cli; print(getattr(hermes_cli,"__version__","?"))' 2>&1 | tail -1)"
     case "$HV" in
@@ -163,7 +180,7 @@ hard = ["hermes_cli", "hermes_state", "tui_gateway", "openai", "cryptography",
         "psutil", "PIL", "pydantic"]
 # hermes parses YAML through ruamel.yaml; pyyaml is a fallback / only pinned by
 # some refs, anydoc/truststore/defusedxml only by others. Warn, do not fail.
-optional = ["yaml", "anydoc", "truststore", "defusedxml"]
+optional = ["yaml", "ruamel.yaml", "anydoc", "truststore", "defusedxml"]
 bad = []
 for m in hard:
     try:
@@ -253,6 +270,16 @@ BUNDLED="$SRC/hermes_cli/tui_dist/entry.js"
 SRC_BUNDLE="$SRC/ui-tui/dist/entry.js"
 if [ -f "$BUNDLED" ]; then
     ok "hermes_cli/tui_dist/entry.js ($(stat -c %s "$BUNDLED" 2>/dev/null || echo '?') bytes) — prebuilt, no npm needed"
+    KIT_SUMS="$HERE/../dist/SHA256SUMS"
+    if [ -f "$KIT_SUMS" ]; then
+        KIT_WANT="$(awk '$2 == "ui-tui-entry.js" || $2 == "*ui-tui-entry.js" { print $1; exit }' "$KIT_SUMS")"
+        KIT_HAVE="$(hi_sha256_of "$BUNDLED" 2>/dev/null || true)"
+        if [ -n "$KIT_WANT" ] && [ "$KIT_HAVE" = "$KIT_WANT" ]; then
+            ok "TUI bundle matches kit dist/SHA256SUMS"
+        else
+            warn "TUI bundle checksum differs from kit dist/ui-tui-entry.js (custom/older bundle?)"
+        fi
+    fi
 elif [ -f "$SRC_BUNDLE" ]; then
     ok "ui-tui/dist/entry.js ($(stat -c %s "$SRC_BUNDLE" 2>/dev/null || echo '?') bytes)"
 else
@@ -261,15 +288,24 @@ fi
 
 # --- config -----------------------------------------------------------------
 sec "config"
-[ -d "$HOME/.hermes" ] && ok "$HOME/.hermes exists" || warn "$HOME/.hermes missing"
-[ -f "$HOME/.hermes/config.yaml" ] && ok "config.yaml present" || warn "no config.yaml"
-[ -f "$HOME/.hermes/.env" ] && ok ".env present" || warn "no .env (add your API key)"
-if [ -f "$HOME/.hermes/config.yaml" ]; then
+HHOME="${HERMES_HOME:-$HOME/.hermes}"
+[ -d "$HHOME" ] && ok "$HHOME exists" || warn "$HHOME missing"
+[ -f "$HHOME/config.yaml" ] && ok "config.yaml present" || warn "no config.yaml"
+[ -f "$HHOME/.env" ] && ok ".env present" || warn "no .env (add your API key)"
+if [ -f "$HHOME/.env" ]; then
+    env_perm="$(stat -c %a "$HHOME/.env" 2>/dev/null || true)"
+    case "$env_perm" in
+        600|400) ok ".env permissions ${env_perm}" ;;
+        "") ;;
+        *) warn ".env permissions are ${env_perm} (expected 600)" ;;
+    esac
+fi
+if [ -f "$HHOME/config.yaml" ]; then
     n="$(awk '
         /^[A-Za-z_][A-Za-z0-9_]*:/ { in_ts = ($1 == "toolsets:") }
         in_ts && /^[[:space:]]*-[[:space:]]/ { c++ }
         END { print c + 0 }
-    ' "$HOME/.hermes/config.yaml" 2>/dev/null)"
+    ' "$HHOME/config.yaml" 2>/dev/null)"
     [ "${n:-0}" -gt 0 ] && ok "$n toolset entries in config.yaml" \
                         || warn "config.yaml lists no toolsets — a typo silently yields 0 tools"
 fi

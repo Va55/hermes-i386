@@ -16,12 +16,15 @@
 # paste on the git host to finish (2).
 #
 # HONESTY NOTE: ssh-keyscan is trust-on-first-use, not verification — it records
-# whatever key the host presents on an unauthenticated connection. On a LAN
-# mirror that is usually acceptable; on an untrusted network compare the key
-# against a fingerprint obtained out of band (ssh-keygen -lf), or pass a
-# pre-pinned known_hosts file instead.
+# whatever key the host presents on an unauthenticated connection. Set
+# GIT_HOST_FINGERPRINT=SHA256:... (from an out-of-band source) to verify the
+# scanned key before it is accepted.
 #
 set -uo pipefail
+
+for c in ssh ssh-keygen ssh-keyscan; do
+    command -v "$c" >/dev/null 2>&1 || { echo "error: required command not found: $c" >&2; exit 1; }
+done
 
 # --- defaults: your own git server (no internal values baked in) -----------
 GIT_HOST="${1:?usage: $0 GIT_HOST [GIT_USER] [GIT_PATH]}"
@@ -39,13 +42,30 @@ touch ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
 
 if ssh-keygen -F "$GIT_HOST" >/dev/null 2>&1; then
     echo "  $GIT_HOST already in known_hosts"
-elif ssh-keyscan -H "$GIT_HOST" >> ~/.ssh/known_hosts 2>/dev/null \
-     && ssh-keygen -F "$GIT_HOST" >/dev/null 2>&1; then
-    echo "  recorded the key presented by $GIT_HOST (unverified — TOFU)"
-    echo "  fingerprint: $(ssh-keygen -F "$GIT_HOST" -l 2>/dev/null | head -1 | awk '{print $2, $4}')"
+    if [ -n "${GIT_HOST_FINGERPRINT:-}" ] \
+       && ! ssh-keygen -F "$GIT_HOST" -l 2>/dev/null | grep -qF -- "$GIT_HOST_FINGERPRINT"; then
+        echo "error: existing known_hosts entry for $GIT_HOST does not match GIT_HOST_FINGERPRINT" >&2
+        exit 1
+    fi
 else
-    echo "  WARNING: could not fetch the host key for $GIT_HOST"
-    echo "           (is it reachable? otherwise copy its /etc/ssh/ssh_host_*_key.pub)"
+    KEYS_TMP="$(mktemp)"
+    if ssh-keyscan -H "$GIT_HOST" > "$KEYS_TMP" 2>/dev/null && [ -s "$KEYS_TMP" ]; then
+        if [ -n "${GIT_HOST_FINGERPRINT:-}" ]; then
+            if ! ssh-keygen -lf "$KEYS_TMP" 2>/dev/null | grep -qF -- "$GIT_HOST_FINGERPRINT"; then
+                rm -f "$KEYS_TMP"
+                echo "error: scanned host key does not match GIT_HOST_FINGERPRINT" >&2
+                exit 1
+            fi
+            echo "  scanned key matches GIT_HOST_FINGERPRINT"
+        fi
+        cat "$KEYS_TMP" >> ~/.ssh/known_hosts
+        echo "  recorded the key presented by $GIT_HOST (TOFU; verify fingerprint out of band)"
+        echo "  fingerprint: $(ssh-keygen -F "$GIT_HOST" -l 2>/dev/null | head -1 | awk '{print $2, $4}')"
+    else
+        echo "  WARNING: could not fetch the host key for $GIT_HOST"
+        echo "           (is it reachable? otherwise copy its /etc/ssh/ssh_host_*_key.pub)"
+    fi
+    rm -f "$KEYS_TMP"
 fi
 
 # --- 2. ensure a client key exists -----------------------------------------
@@ -57,10 +77,23 @@ for k in id_ed25519 id_rsa; do
 done
 
 if [ -z "$KEY" ]; then
-    ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519" \
-        -C "hermes-i386@$(hostname 2>/dev/null || echo unknown)" >/dev/null 2>&1
+    if [ -t 0 ]; then
+        # interactive: let ssh-keygen prompt for a passphrase
+        ssh-keygen -t ed25519 -f "$HOME/.ssh/id_ed25519" \
+            -C "hermes-i386@$(hostname 2>/dev/null || echo unknown)" || {
+            echo "error: ssh-keygen failed" >&2; exit 1; }
+        echo "  generated $KEY (passphrase-protected; load it with ssh-add)"
+    elif [ "${GIT_ACCESS_EMPTY_PASSPHRASE:-0}" = "1" ]; then
+        ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519" \
+            -C "hermes-i386@$(hostname 2>/dev/null || echo unknown)" >/dev/null 2>&1 || {
+            echo "error: ssh-keygen failed" >&2; exit 1; }
+        echo "  generated $KEY (EMPTY passphrase — explicitly requested)"
+    else
+        echo "error: non-interactive and no SSH key exists; pre-create one or set GIT_ACCESS_EMPTY_PASSPHRASE=1" >&2
+        exit 1
+    fi
+    chmod 600 "$HOME/.ssh/id_ed25519" 2>/dev/null || true
     KEY="$HOME/.ssh/id_ed25519"
-    echo "  generated $KEY"
 else
     echo "  using existing $KEY"
 fi
@@ -68,10 +101,15 @@ fi
 # --- 3. connectivity --------------------------------------------------------
 echo
 echo "=== connectivity ==="
-if ssh -o BatchMode=yes -o ConnectTimeout=8 "$GIT_USER@$GIT_HOST" true 2>/dev/null; then
+SSH_ERR="$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$GIT_USER@$GIT_HOST" true 2>&1)"
+SSH_RC=$?
+if [ "$SSH_RC" -eq 0 ]; then
     echo "  authorized — clone with:"
     echo "    git clone $GIT_USER@$GIT_HOST:$GIT_PATH"
 else
+    if printf '%s' "$SSH_ERR" | grep -qiE 'host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED'; then
+        echo "  WARNING: host key verification failed — compare the fingerprint out of band and fix ~/.ssh/known_hosts"
+    fi
     echo "  not authorized yet. Append this public key to"
     echo "    $GIT_USER@$GIT_HOST:~/.ssh/authorized_keys"
     echo

@@ -420,6 +420,11 @@ To bump the pin later you would need (at minimum):
 
 ## 11. Alpine status
 
+- **Python 3.14 on Alpine 3.25 is outside the pinned range**:
+  `hermes-agent v2026.9.24` declares `requires-python = ">=3.11,<3.14"`.
+  `provision-hermes-i386.sh` enforces that bound; use Alpine 3.23 (Python 3.12)
+  or another Python 3.11–3.13 interpreter for Alpine 3.25.
+
 - The prebuilt Node in `dist/` is glibc-only (`NEEDED libc.so.6`,
   `ld-linux.so.2`); `install-node-i386.sh` refuses on musl with instructions.
 - The prebuilt libheif in `dist/` is glibc-only for the same reason;

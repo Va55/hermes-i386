@@ -4,10 +4,11 @@
 #   bash install-node-i386.sh [OPTIONS] [TARBALL] [PREFIX]
 #
 # Options:
-#   --link        symlink node/npm/npx/corepack into /usr/local/bin (default
-#                 when passwordless sudo is available AND PREFIX is the default
-#                 $HOME/node22; custom prefixes are never linked)
-#   --no-link     never touch /usr/local/bin (use for throwaway prefixes/tests)
+#   --link        symlink node/npm/npx/corepack into /usr/local/bin (OPT-IN;
+#                 the links point into user-writable PREFIX — prefer PATH)
+#   --no-link     never touch /usr/local/bin (default)
+#   --system      install root-owned into /opt/node<MAJOR> and link
+#                 /usr/local/bin/* (run with sudo; implies --link)
 #   --no-checksum skip the dist/SHA256SUMS verification (not recommended)
 #   -h, --help    this message
 #
@@ -24,21 +25,24 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 hi_detect_platform
 
-DO_LINK="auto"
+DO_LINK="0"
 DO_CHECKSUM=1
+DO_SYSTEM=0
 TARBALL=""
 PREFIX=""
+PREFIX_SET=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --link)        DO_LINK=1; shift ;;
         --no-link)     DO_LINK=0; shift ;;
         --no-checksum) DO_CHECKSUM=0; shift ;;
-        -h|--help)     sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --system)      DO_SYSTEM=1; shift ;;
+        -h|--help)     sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*)            echo "unknown option: $1" >&2; exit 2 ;;
         *)
             if [ -z "$TARBALL" ]; then TARBALL="$1"
-            elif [ -z "$PREFIX" ]; then PREFIX="$1"
+            elif [ -z "$PREFIX" ]; then PREFIX="$1"; PREFIX_SET=1
             else echo "unexpected argument: $1" >&2; exit 2; fi
             shift ;;
     esac
@@ -58,10 +62,22 @@ fi
 
 # derive a prefix from the tarball name if not given
 DEFAULT_PREFIX="$HOME/node22"
-if [ -z "$PREFIX" ]; then
+if [ "$DO_SYSTEM" = "1" ]; then
+    [ "$PREFIX_SET" = "0" ] || { echo "error: --system cannot be combined with an explicit PREFIX" >&2; exit 2; }
+    [ "$(id -u)" = "0" ] || { echo "error: --system installs root-owned files in /opt and /usr/local/bin; run with sudo" >&2; exit 2; }
+    base="$(basename "$TARBALL")"
+    sys_major="$(echo "${base#node}" | cut -d. -f1)"
+    case "$sys_major" in ''|*[!0-9]*) echo "error: cannot derive Node major from tarball name '$base'" >&2; exit 2 ;; esac
+    PREFIX="/opt/node${sys_major}"
+    DO_LINK=1
+elif [ -z "$PREFIX" ]; then
     base="$(basename "$TARBALL")"            # node22.22.0-i386.tar.gz
     PREFIX="$HOME/node$(echo "${base#node}" | cut -d. -f1)"   # -> $HOME/node22
 fi
+
+while [ "${#PREFIX}" -gt 1 ] && [ "${PREFIX%/}" != "$PREFIX" ]; do PREFIX="${PREFIX%/}"; done
+hi_require_i386_host || hi_die "host is not 32-bit x86 (set HERMES_I386_ALLOW_NON_I386=1 to override)"
+hi_validate_destructive_path "$PREFIX" PREFIX || hi_die "refusing unsafe PREFIX '$PREFIX'"
 
 echo "=== install-node-i386 ==="
 echo "    platform: ${DISTRO} / ${LIBC}"
@@ -94,15 +110,20 @@ if [ "$DO_CHECKSUM" -eq 1 ]; then
         [ -f "$c" ] && sums="$c" && break
     done
     if [ -n "$sums" ]; then
-        hi_verify_sha256 "$TARBALL" "$sums" || hi_die "refusing to install a tarball that fails its checksum (use --no-checksum to override)"
+        hi_verify_sha256 "$TARBALL" "$sums" || hi_die "refusing to install a tarball that fails its checksum (use --no-checksum to explicitly override)"
     else
-        hi_warn "no SHA256SUMS found — installing without checksum verification"
+        hi_die "no SHA256SUMS found — refusing to install an unverified tarball (use --no-checksum to explicitly override)"
     fi
 fi
 
 # --- extract -------------------------------------------------------------------
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+STAGE=""
+BACKUP=""
+cleanup_tmp() {
+    rm -rf "$TMP" "${STAGE:-}"
+}
+trap cleanup_tmp EXIT
 tar xzf "$TARBALL" -C "$TMP" || hi_die "could not extract $TARBALL"
 
 # the archive may contain node22/ or the files directly
@@ -116,12 +137,27 @@ else
 fi
 [ -x "$SRC/bin/node" ] || hi_die "no bin/node in tarball"
 
-rm -rf "$PREFIX"
-mkdir -p "$PREFIX"
-cp -a "$SRC"/. "$PREFIX"/ || hi_die "could not copy into $PREFIX"
+PARENT="$(dirname "$PREFIX")"
+mkdir -p "$PARENT" || hi_die "cannot create parent directory $PARENT"
+STAGE="$(mktemp -d "$PARENT/.node-stage.XXXXXX")" || hi_die "cannot create staging directory in $PARENT"
+cp -a "$SRC"/. "$STAGE"/ || hi_die "could not copy into staging directory $STAGE"
+if [ "$DO_SYSTEM" = "1" ]; then chown -R 0:0 "$STAGE" || hi_die "could not chown staging directory"; fi
+chmod +x "$STAGE/bin/node" "$STAGE"/bin/* 2>/dev/null || true
+hi_node_runtime_ok "$STAGE/bin/node" || hi_die "staged node does not run on this host (existing $PREFIX left untouched)"
+
+if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
+    BACKUP="$(mktemp -d "$PARENT/.node-backup.XXXXXX")" || hi_die "cannot create backup directory in $PARENT"
+    rmdir "$BACKUP" || true
+    mv "$PREFIX" "$BACKUP" || hi_die "could not move existing $PREFIX aside"
+fi
+if ! mv "$STAGE" "$PREFIX"; then
+    [ -n "$BACKUP" ] && mv "$BACKUP" "$PREFIX" 2>/dev/null || true
+    hi_die "could not move staged node into $PREFIX"
+fi
+STAGE=""
+if [ -n "$BACKUP" ]; then rm -rf "$BACKUP" || true; BACKUP=""; fi
 
 NODE_BIN="$PREFIX/bin/node"
-chmod +x "$NODE_BIN" "$PREFIX"/bin/* 2>/dev/null || true
 
 echo "--- installed ---"
 hi_node_runtime_ok "$NODE_BIN" || hi_die "installed node does not run on this host"
@@ -130,18 +166,29 @@ echo "    arch: $("$NODE_BIN" -p 'process.arch + " / " + process.platform' 2>/de
 
 # --- link into PATH ------------------------------------------------------------
 echo
+if [ "$DO_LINK" = "0" ] && [ "${HERMES_I386_ALLOW_SUDO_LINK:-0}" = "1" ]; then
+    DO_LINK="auto"
+fi
 if [ "$DO_LINK" = "0" ]; then
-    echo "--- --no-link: /usr/local/bin untouched ---"
+    echo "--- /usr/local/bin untouched (default); add PATH instead: ---"
+    echo "    export PATH=\"$PREFIX/bin:\$PATH\""
+    echo "    (or pass --link / set HERMES_I386_ALLOW_SUDO_LINK=1 to link into /usr/local/bin)"
 elif [ "$DO_LINK" = "auto" ] && [ "$PREFIX" != "$DEFAULT_PREFIX" ]; then
     echo "--- custom prefix: /usr/local/bin untouched; add this to your shell profile ---"
     echo "    export PATH=\"$PREFIX/bin:\$PATH\""
-elif sudo -n true 2>/dev/null; then
+elif [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then
+    link_failed=0
     for b in node npm npx corepack; do
-        [ -e "$PREFIX/bin/$b" ] && sudo -n ln -sf "$PREFIX/bin/$b" "/usr/local/bin/$b"
+        [ -e "$PREFIX/bin/$b" ] || continue
+        hi_link_usr_local "$PREFIX/bin/$b" "$b" || link_failed=1
     done
-    echo "--- linked into /usr/local/bin (apt binaries untouched) ---"
-    echo "    node -> /usr/local/bin/node ($("$NODE_BIN" --version 2>/dev/null))"
-    echo "    npm  -> /usr/local/bin/npm  ($(PATH="$PREFIX/bin:$PATH" "$PREFIX/bin/npm" --version 2>/dev/null))"
+    if [ "$link_failed" -eq 0 ]; then
+        echo "--- linked into /usr/local/bin (apt binaries untouched) ---"
+        echo "    node -> /usr/local/bin/node ($("$NODE_BIN" --version 2>/dev/null))"
+        echo "    npm  -> /usr/local/bin/npm  ($(PATH="$PREFIX/bin:$PATH" "$PREFIX/bin/npm" --version 2>/dev/null))"
+    else
+        hi_warn "some /usr/local/bin links were not created (see warnings above)"
+    fi
 else
     echo "--- no passwordless sudo; add this to your shell profile ---"
     echo "    export PATH=\"$PREFIX/bin:\$PATH\""

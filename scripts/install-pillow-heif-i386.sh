@@ -66,28 +66,70 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+hi_require_i386_host || hi_die "host is not 32-bit x86 (set HERMES_I386_ALLOW_NON_I386=1 to override)"
+
 [ -n "$VENV" ] || VENV="$HOME/hermes-agent/venv"
 PY="$VENV/bin/python"
-PIP="$VENV/bin/pip"
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 step() { printf '\n=== %s ===\n' "$*"; }
 ok()   { printf '  + %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*" >&2; }
 die()  { printf '\n  FATAL: %s\n' "$*" >&2; exit 1; }
 
-# scratch dir (no predictable /tmp paths)
+# scratch dir (no predictable /tmp paths); keep logs when the install fails
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+cleanup_work() {
+    local rc=$?
+    if [ "$rc" -eq 0 ]; then
+        rm -rf "$WORK"
+    elif [ -d "$WORK" ]; then
+        warn "pillow-heif install failed — logs kept in $WORK"
+    fi
+}
+trap cleanup_work EXIT
 
-# run a command as root only when needed
+# can the current user create/write inside a path (walking up to an existing ancestor)?
+can_write_path() {
+    local p="$1"
+    while [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
+    [ -w "$p" ]
+}
+
+# run a command as root only when needed; user-writable --prefix needs no sudo
 as_root() {
     if [ "$(id -u)" = "0" ]; then
+        "$@"
+    elif can_write_path "$PREFIX/lib"; then
         "$@"
     elif sudo -n true 2>/dev/null; then
         sudo -n "$@"
     else
         die "need root (or passwordless sudo) for: $*"
     fi
+}
+
+# System-installed libheif files must not stay owned by the invoking user.
+fix_libheif_ownership() {
+    local f
+    [ "$(id -u)" = "0" ] || [ "$PREFIX" = "/usr/local" ] || return 0
+    for f in "$PREFIX/lib"/libheif.so* "$PREFIX/lib/pkgconfig/libheif.pc"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        as_root chown -h root:root "$f" || warn "could not chown $f to root:root"
+    done
+    if [ -d "$PREFIX/include/libheif" ]; then
+        as_root chown -R root:root "$PREFIX/include/libheif" \
+            || warn "could not chown $PREFIX/include/libheif to root:root"
+    fi
+}
+
+# Point the installed pkg-config file at the final --prefix (CMake staging
+# always installs into a temp directory, and the cached .pc assumes /usr/local).
+rewrite_libheif_pc() {
+    local pc="$PREFIX/lib/pkgconfig/libheif.pc" esc
+    [ -f "$pc" ] || return 0
+    esc="$(printf '%s' "$PREFIX" | sed 's/[\\&|]/\\\\&/g')"
+    as_root sed -i "s|^prefix=.*|prefix=$esc|" "$pc"
 }
 
 echo "install-pillow-heif-i386"
@@ -102,7 +144,7 @@ echo "  pillow-heif : $PH_VER"
 # --- 1. preconditions -------------------------------------------------------
 step "preconditions"
 missing=0
-for t in cmake pkg-config make gcc; do
+for t in cmake pkg-config make gcc python3; do
     if command -v "$t" >/dev/null 2>&1; then
         ok "$t"
     else
@@ -134,7 +176,16 @@ else
         *)      warn "  install it to save time: sudo apt-get install -y libde265-dev" ;;
     esac
 fi
-[ "$missing" -eq 0 ] || die "install the missing build tools first (cmake pkg-config make gcc)"
+has_libde265_runtime() {
+    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libde265\.so'; then
+        return 0
+    fi
+    find /lib /usr/lib -maxdepth 4 -name 'libde265.so*' 2>/dev/null | grep -q . && return 0
+    return 1
+}
+libde265_rt=0
+has_libde265_runtime && libde265_rt=1
+[ "$missing" -eq 0 ] || die "install the missing build tools first (cmake pkg-config make gcc python3)"
 
 # --- 2. is a good enough libheif already there? -----------------------------
 need_build=1
@@ -171,6 +222,9 @@ EOF
 
     if [ "$USE_CACHE" -eq 1 ] && [ -f "$CACHE" ]; then
         step "installing prebuilt libheif $LIBHEIF_VER from dist/"
+        if [ "$libde265_rt" -eq 0 ]; then
+            die "the prebuilt libheif needs libde265.so.0 at runtime, but it is not installed — install libde265 (e.g. libde265-dev / libde265-0) or pass --no-cache to build libde265 from source"
+        fi
         ok "cache: $CACHE ($(stat -c %s "$CACHE") bytes)"
         hi_verify_sha256 "$CACHE" "$HERE/../dist/SHA256SUMS" || die "libheif cache failed checksum verification (pass --no-cache to build from source)"
         tar xzf "$CACHE" -C "$WORK" || die "could not extract $CACHE"
@@ -179,11 +233,9 @@ EOF
         as_root mkdir -p "$PREFIX/lib" "$PREFIX/include"
         as_root cp -a "$SRC/lib/." "$PREFIX/lib/"
         as_root cp -a "$SRC/include/." "$PREFIX/include/"
-        # rewrite the pkg-config prefix if installing somewhere non-default
-        if [ -f "$PREFIX/lib/pkgconfig/libheif.pc" ] && [ "$PREFIX" != "/usr/local" ]; then
-            as_root sed -i "s|^prefix=.*|prefix=$PREFIX|" "$PREFIX/lib/pkgconfig/libheif.pc"
-            ok "rewrote libheif.pc prefix -> $PREFIX"
-        fi
+        fix_libheif_ownership
+        rewrite_libheif_pc
+        ok "pkg-config prefix -> $PREFIX"
         as_root ldconfig 2>/dev/null || true
         # the tarball used to contain dangling symlinks; refuse to continue if so
         if [ ! -e "$PREFIX/lib/libheif.so" ]; then
@@ -192,31 +244,85 @@ EOF
         ok "installed from cache"
     else
         step "building libheif $LIBHEIF_VER from source"
-        warn "this is the slow part: ~10-15 min on a Core Duo"
-        [ -f "$CACHE" ] && warn "cache exists but --no-cache was given"
+        warn "this is the slow part: ~10-15 min on a Core Duo (parallel make uses nproc)"
+        [ -f "$CACHE" ] && warn "cache exists but --no-cache was given; using source build"
 
-        "$PIP" download --no-deps --no-binary :all: "pillow-heif==$PH_VER" -d "$WORK/dl" >/dev/null 2>&1 \
-            || die "could not download the pillow-heif sdist"
-        tar xzf "$WORK"/dl/pillow_heif-*.tar.gz -C "$WORK" \
-            || die "could not extract the pillow-heif sdist"
-        BL="$WORK/pillow_heif-$PH_VER/libheif"
-        [ -f "$BL/build_libs.py" ] || die "build_libs.py not found in the sdist"
+        src_sha="${LIBHEIF_SHA256:-}"
+        if [ -z "$src_sha" ] && [ "$LIBHEIF_VER" = "1.23.0" ]; then
+            src_sha="50ea4fbd1e19c7b8820271d6d0c73f2623fec5d659ce9fae57e48dbeb94fab9a"
+        fi
+        if [ -z "$src_sha" ]; then
+            die "no pinned source SHA256 for libheif $LIBHEIF_VER — set LIBHEIF_SHA256=<sha256>"
+        fi
+        printf '%s' "$src_sha" | grep -Eq '^[0-9a-f]{64}$' \
+            || die "LIBHEIF_SHA256 must be 64 lowercase hex characters"
 
-        # Build unprivileged into $WORK/inst, then install with root only for the copy:
-        # do not execute a freshly downloaded build script as root.
-        mkdir -p "$WORK/inst" "$WORK/build"
-        ( cd "$BL" && env \
-              INSTALL_DIR_LIBS="$WORK/inst" \
-              BUILD_DIR="$WORK/build" \
-              PH_LIGHT_ACTION=1 \
-              python3 build_libs.py ) > "$WORK/build.log" 2>&1 \
-            || { tail -15 "$WORK/build.log" | sed 's/^/    /'; die "libheif build failed (log above)"; }
+        # Prefer the source archive shipped inside the checksummed cache tarball.
+        mkdir -p "$WORK/dl"
+        src_archive="$WORK/dl/libheif-src.tar.gz"
+        if [ -f "$CACHE" ]; then
+            hi_verify_sha256 "$CACHE" "$HERE/../dist/SHA256SUMS" \
+                || die "libheif cache failed checksum verification"
+            tar xzf "$CACHE" -C "$WORK" \
+                "libheif-${LIBHEIF_VER}-i386/SOURCES/libheif-v${LIBHEIF_VER}-source.tar.gz" \
+                2>/dev/null || true
+            embedded="$WORK/libheif-${LIBHEIF_VER}-i386/SOURCES/libheif-v${LIBHEIF_VER}-source.tar.gz"
+            [ -f "$embedded" ] && cp "$embedded" "$src_archive"
+        fi
+        if [ ! -f "$src_archive" ]; then
+            url="https://github.com/strukturag/libheif/archive/refs/tags/v${LIBHEIF_VER}.tar.gz"
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL --retry 3 -o "$src_archive" "$url" || die "could not download libheif $LIBHEIF_VER source"
+            else
+                wget -q -O "$src_archive" "$url" || die "could not download libheif $LIBHEIF_VER source"
+            fi
+        fi
+        printf '%s  %s\n' "$src_sha" "$src_archive" | sha256sum -c - \
+            || die "libheif $LIBHEIF_VER source failed SHA256 verification"
+
+        pkg-config --exists libde265 2>/dev/null \
+            || die "libde265 development files not found — install libde265-dev before building libheif from source"
+
+        mkdir -p "$WORK/heif-src" "$WORK/heif-build" "$WORK/inst"
+        tar xzf "$src_archive" -C "$WORK/heif-src" --strip-components=1 \
+            || die "could not extract libheif source"
+        cmake -S "$WORK/heif-src" -B "$WORK/heif-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$WORK/inst" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DWITH_OPENJPH_DECODER=OFF -DWITH_OPENJPH_ENCODER=OFF \
+            -DWITH_OpenH264_DECODER=OFF -DWITH_OpenH264_ENCODER=OFF \
+            -DWITH_HEADER_COMPRESSION=OFF \
+            -DWITH_LIBDE265=ON -DWITH_LIBDE265_PLUGIN=OFF \
+            -DWITH_X265=OFF -DWITH_X265_PLUGIN=OFF \
+            -DWITH_AOM_DECODER=OFF -DWITH_AOM_DECODER_PLUGIN=OFF \
+            -DWITH_AOM_ENCODER=OFF -DWITH_AOM_ENCODER_PLUGIN=OFF \
+            -DWITH_RAV1E=OFF -DWITH_RAV1E_PLUGIN=OFF \
+            -DWITH_DAV1D=OFF -DWITH_DAV1D_PLUGIN=OFF \
+            -DWITH_SvtEnc=OFF -DWITH_SvtEnc_PLUGIN=OFF \
+            -DWITH_KVAZAAR=OFF -DWITH_KVAZAAR_PLUGIN=OFF \
+            -DWITH_JPEG_DECODER=OFF -DWITH_JPEG_ENCODER=OFF \
+            -DWITH_OpenJPEG_DECODER=OFF -DWITH_OpenJPEG_ENCODER=OFF \
+            -DENABLE_PLUGIN_LOADING=OFF -DWITH_LIBSHARPYUV=OFF \
+            -DWITH_EXAMPLES=OFF -DWITH_EXAMPLE_HEIF_VIEW=OFF \
+            -DWITH_GDK_PIXBUF=OFF -DBUILD_TESTING=OFF \
+            > "$WORK/configure.log" 2>&1 \
+            || { tail -20 "$WORK/configure.log" | sed 's/^/    /'; die "libheif cmake configure failed"; }
+        cmake --build "$WORK/heif-build" -j"$(nproc 2>/dev/null || echo 2)" \
+            > "$WORK/build.log" 2>&1 \
+            || { tail -20 "$WORK/build.log" | sed 's/^/    /'; die "libheif build failed"; }
+        cmake --install "$WORK/heif-build" --prefix "$WORK/inst" \
+            >> "$WORK/build.log" 2>&1 \
+            || { tail -20 "$WORK/build.log" | sed 's/^/    /'; die "libheif install to staging failed"; }
         [ -f "$WORK/inst/lib/libheif.so" ] || die "build produced no libheif in $WORK/inst/lib"
         as_root mkdir -p "$PREFIX/lib" "$PREFIX/include"
         as_root cp -a "$WORK/inst/lib/." "$PREFIX/lib/"
         as_root cp -a "$WORK/inst/include/." "$PREFIX/include/"
+        rewrite_libheif_pc
+        fix_libheif_ownership
         as_root ldconfig 2>/dev/null || true
-        ok "libheif $LIBHEIF_VER built and installed to $PREFIX"
+        ok "libheif $LIBHEIF_VER built from verified source and installed to $PREFIX"
+
     fi
 fi
 
@@ -225,6 +331,10 @@ step "libheif visibility"
 pkg-config --exists libheif 2>/dev/null \
     || die "pkg-config cannot find libheif — check $PREFIX/lib/pkgconfig (or LIBHEIF_PATH)"
 ok "pkg-config libheif: $(pkg-config --modversion libheif)"
+LIBHEIF_PREFIX="$(pkg-config --variable=prefix libheif 2>/dev/null || true)"
+[ -n "$LIBHEIF_PREFIX" ] || LIBHEIF_PREFIX="$PREFIX"
+# Repair ownership if an older kit installed these files as the invoking user.
+fix_libheif_ownership
 ok "  cflags: $(pkg-config --cflags-only-I libheif)"
 ok "  libs:   $(pkg-config --libs-only-L libheif)"
 if ! printf 'int main(void){return 0;}\n' | gcc -x c - -lheif -o "$WORK/linktest" > "$WORK/link.log" 2>&1; then
@@ -238,8 +348,8 @@ ok "link test: -lheif resolves"
 # one, independent of ld.so.conf ordering. Both exports matter: plain shell
 # assignment is not inherited by pip.
 step "building pillow-heif $PH_VER (with rpath)"
-export LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib"
-export LD_RUN_PATH="$PREFIX/lib"
+export LDFLAGS="-L$LIBHEIF_PREFIX/lib -Wl,-rpath,$LIBHEIF_PREFIX/lib"
+export LD_RUN_PATH="$LIBHEIF_PREFIX/lib"
 ok "LDFLAGS=$LDFLAGS"
 if "$VENV/bin/pip" install --no-cache-dir --force-reinstall --no-deps \
         "pillow-heif==$PH_VER" > "$WORK/ph-install.log" 2>&1; then
@@ -269,9 +379,9 @@ if [ -n "$SO" ]; then
     loaded="$(ldd "$SO" 2>/dev/null | awk '/libheif/{print $3}')"
     ok "loads libheif from: ${loaded:-<unresolved>}"
     case "$loaded" in
-        "$PREFIX"/*) ok "resolves to our build ($PREFIX)" ;;
+        "$LIBHEIF_PREFIX"/*) ok "resolves to $LIBHEIF_PREFIX" ;;
         "")          warn "libheif not resolved" ;;
-        *)           warn "resolves to $loaded, NOT $PREFIX — version skew likely" ;;
+        *)           warn "resolves to $loaded, NOT $LIBHEIF_PREFIX — version skew likely" ;;
     esac
 else
     warn "could not locate the built extension"
@@ -289,7 +399,8 @@ else
     die "pillow-heif does not import — see the error above"
 fi
 
+ACTUAL_LIBHEIF="$("$PY" -c 'import pillow_heif; print(pillow_heif.libheif_version())' 2>/dev/null || echo "$LIBHEIF_VER")"
 printf '\n=== done ===\n'
-printf '  pillow-heif %s against libheif %s\n' "$PH_VER" "$LIBHEIF_VER"
+printf '  pillow-heif %s against libheif %s\n' "$PH_VER" "$ACTUAL_LIBHEIF"
 printf '  NOTE: light mode has no HEVC *encoder* (x265). Decoding HEIC works;\n'
 printf '        writing .heic does not. hermes only decodes.\n'

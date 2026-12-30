@@ -22,4 +22,5 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 Node.js (in `dist/node22.22.0-i386.tar.gz`) is distributed under the MIT license;
-see https://nodejs.org/about/license/.
+see https://nodejs.org/about/license/. Third-party components and licences are
+summarised in `THIRD-PARTY-NOTICES.md`.

@@ -1,13 +1,16 @@
 # dist/ — prebuilt artifacts
 
-All files here are listed in `SHA256SUMS`; `make checksum` verifies them and the
-installers verify the individual file before extracting it.
+All distributable artifacts here (`*.tar.gz`, `*.js`) are listed in `SHA256SUMS`;
+`make checksum` verifies them and rejects unlisted artifacts, and the installers
+refuse to install a file whose checksum is missing or mismatched.
 
 ## node22.22.0-i386.tar.gz
 
 Purpose-built **Node.js 22.22.0 for i386 (ia32)**, targeting Debian 12 bookworm.
 
-Built from source in a bookworm i386 chroot on an 8-core amd64 host, because:
+Built from source in a bookworm i386 chroot (originally on an 8-core amd64
+host; rebuilt on a 24-core Debian 13 host with GPG-verified source and the
+private-mount-ns build script), because:
 
 - nodejs.org stopped publishing `linux-x86` tarballs after v8 (404 for v10+)
 - Debian's own i386 Node 24 requires **GLIBC_2.43**, which no released Debian has
@@ -24,7 +27,7 @@ which runs on bookworm (2.36) and newer.
 | Bundled npm | 10.9.4 |
 | Linkage | dynamic, glibc-linked (interpreter `/lib/ld-linux.so.2`); glibc only — **not** static, **not** musl |
 | Runs on | Debian-family i386 with glibc >= 2.34 (bookworm, trixie, sid). Does **not** run on Alpine/musl |
-| Size | ~43 MB compressed (node + npm + npx + corepack, stripped) |
+| Size | ~42 MB compressed (node + npm + npx + corepack + LICENSE, stripped) |
 
 ### Install
 
@@ -42,8 +45,9 @@ capability checks.
 ### Reproducing
 
 `scripts/build-node-i386.sh 22.22.0` rebuilds this from source (the tarball is
-verified against nodejs.org's `SHASUMS256.txt`). Expect ~63 minutes on 8 cores.
-See `docs/BUILD-NOTES.md`. After a rebuild, regenerate `SHA256SUMS`.
+verified against nodejs.org's `SHASUMS256.txt` and the pinned Node 22.22.0
+source hash). Expect ~63 minutes on 8 cores. See `docs/BUILD-NOTES.md`.
+`make build-node` copies the result to `dist/` and regenerates `SHA256SUMS`.
 
 ### Trust
 
@@ -57,12 +61,14 @@ built from upstream tag **`v2026.9.24`** (`f97608f`, v0.21.5) with Node 26 /
 npm 11 on an amd64 host:
 
 ```sh
-git clone --depth 1 --branch v2026.9.24 https://github.com/NousResearch/hermes-agent.git
-cd hermes-agent
-npm install --workspace ui-tui --no-audit --no-fund     # added 163 packages in 7 s
-npm run build --workspace ui-tui                        # esbuild 0.28.1
-# -> ui-tui/dist/entry.js (3.8 MB)
+bash scripts/build-tui-bundle.sh   # clones pinned ref, npm ci, production/minified esbuild
+# or: make build-tui
 ```
+
+Built with `process.env.NODE_ENV` defined as `"production"` and esbuild
+`minify: true` (`scripts/build-tui-bundle.sh` / `make build-tui`), so the
+development React branches are eliminated and the bundle is ~1.3 MB instead of
+the ~3.8 MB non-minified build. Licence notices are in `NOTICE-ui-tui.txt`.
 
 `provision-hermes-i386.sh` installs it to
 `$HERMES_SRC/hermes_cli/tui_dist/entry.js`. `main_tui_launch.py` checks that
@@ -91,8 +97,8 @@ Built by pillow-heif's own `libheif/build_libs.py` in 32-bit LIGHT mode
 | libc | glibc (`NEEDED libc.so.6`, `ld-linux.so.2`, `libde265.so.0`) — **not** musl |
 | Encoder | none (x265 off) |
 | Decoder | libde265 (HEVC) |
-| Contains | `lib/libheif.so{,.1,.1.23.0}`, `include/libheif/*.h`, `lib/pkgconfig/libheif.pc` |
-| Size | ~1.1 MB |
+| Contains | `lib/libheif.so{,.1,.1.23.0}`, `include/libheif/*.h`, `lib/pkgconfig/libheif.pc`, `COPYING`, `COPYING.libde265`, `SOURCE-OFFER.txt`, `SOURCES/libheif-v1.23.0-source.tar.gz` |
+| Size | ~2.9 MB |
 
 Symlinks are relative inside `lib/` (`libheif.so -> libheif.so.1 ->
 libheif.so.1.23.0`). The first release had them pointing at
@@ -114,11 +120,30 @@ The installer then links pillow-heif with `LDFLAGS=-Wl,-rpath,/usr/local/lib`.
 That is not optional — without it the loader can pick the system libheif (see
 `docs/FINDINGS.md` §7(d)).
 
+## Third-party licences
+
+See `../THIRD-PARTY-NOTICES.md`. The Node tarball includes `node22/LICENSE`; the
+libheif tarball includes `COPYING`, `COPYING.libde265`, `SOURCE-OFFER.txt` and
+the libheif source archive; the TUI bundle has `NOTICE-ui-tui.txt`.
+
+## requirements.lock
+
+`requirements.lock` is the `pip --require-hashes` lock for the pinned
+hermes-agent core dependencies on i386 (sdists, pure-Python wheels and i686
+wheels). It was resolved/verified on Debian 12 i386 (Python 3.11) and Alpine
+3.23 i386 (Python 3.12); `provision-hermes-i386.sh` uses it automatically when
+present (`HERMES_REQUIREMENTS_LOCK` overrides the path).
+
 ## Checksums
 
-`SHA256SUMS` lists every file above. Regenerate after any rebuild:
+`SHA256SUMS` lists every distributable artifact above. Regenerate with
+`bash scripts/lib.sh` helper (`hi_update_dist_sums dist`), `make build-tui`,
+`make build-node`, or manually:
 
 ```sh
-cd dist && sha256sum node22.22.0-i386.tar.gz libheif-1.23.0-i386.tar.gz ui-tui-entry.js > SHA256SUMS
+cd dist && sha256sum node22.22.0-i386.tar.gz libheif-1.23.0-i386.tar.gz ui-tui-entry.js NOTICE-ui-tui.txt requirements.lock > SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
+
+Optionally sign it with `make sign-checksum` (`dist/SHA256SUMS.sig`, verified
+automatically by `make checksum`/`provision-all.sh` when present).
