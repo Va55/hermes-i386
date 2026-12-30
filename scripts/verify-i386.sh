@@ -3,14 +3,22 @@
 #
 #   bash scripts/verify-i386.sh [HERMES_SRC] [NODE_PREFIX]
 #
+# Environment:
+#   HERMES_SRC      checkout to check        (default: $HOME/hermes-agent)
+#   PREFIX          Node prefix              (default: $HOME/node22)
+#   HERMES_VENV     venv to inspect          (default: $HERMES_SRC/venv, then
+#                                             $HOME/hermes-agent/venv)
+#   HERMES_LAUNCHER launcher script          (default: ~/hermes-tui, then
+#                                             ~/.local/bin/hermes, /usr/local/bin/hermes)
+#
 # Exits non-zero if any hard check fails. Warnings do not fail.
 #
 set -uo pipefail
 
-DISTRO="unknown"; LIBC="glibc"
-[ -f /etc/os-release ] && . /etc/os-release
-case "${ID:-}" in alpine) DISTRO="alpine" ;; esac
-ldd --version 2>&1 | grep -qi musl && LIBC="musl"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/lib.sh"
+
+hi_detect_platform
 
 SRC="${1:-${HERMES_SRC:-$HOME/hermes-agent}}"
 PREFIX="${2:-${PREFIX:-$HOME/node22}}"
@@ -22,24 +30,19 @@ warn() { printf '  [--] %s\n' "$*"; warnn=$((warnn+1)); }
 sec()  { printf '\n=== %s ===\n' "$*"; }
 
 echo "hermes-i386 verification"
-echo "  src:    $SRC"
-echo "  prefix: $PREFIX"
+echo "  platform: ${DISTRO} / ${LIBC}"
+echo "  src:      $SRC"
+echo "  prefix:   $PREFIX"
 
 # --- node -------------------------------------------------------------------
 sec "node"
 NODE_BIN="$PREFIX/bin/node"
+NODE_RUNS=0
 if [ -x "$NODE_BIN" ]; then
     ok "node binary: $NODE_BIN"
 elif command -v node >/dev/null 2>&1; then
     NODE_BIN="$(command -v node)"
     warn "using PATH node: $NODE_BIN (prefix node not found)"
-    if [ "$LIBC" = "musl" ]; then
-        if file "$NODE_BIN" 2>/dev/null | grep -q "ld-linux"; then
-            bad "node is glibc-linked on musl system — will NOT run"
-        else
-            ok "node is musl-compatible"
-        fi
-    fi
 else
     bad "no node binary (looked in $PREFIX/bin and PATH)"
     NODE_BIN=""
@@ -48,49 +51,68 @@ fi
 if [ -n "$NODE_BIN" ]; then
     NV="$("$NODE_BIN" --version 2>/dev/null)"
     NA="$("$NODE_BIN" -p 'process.arch' 2>/dev/null)"
-    [ -n "$NV" ] && ok "version: $NV" || bad "node does not run"
+    if [ -n "$NV" ]; then
+        ok "version: $NV"
+        NODE_RUNS=1
+    else
+        bad "node does not run: $NODE_BIN"
+        if [ "$LIBC" = "musl" ] && grep -aq 'ld-linux\.so' "$NODE_BIN" 2>/dev/null; then
+            warn "  it is a glibc-linked binary on a musl system — install a musl node (apk add nodejs)"
+        fi
+    fi
     [ "$NA" = "ia32" ] && ok "arch: ia32" || warn "arch: $NA (expected ia32)"
 
-    major="${NV#v}"; major="${major%%.*}"
-    minor="$(echo "$NV" | cut -d. -f2)"
-    if [ "${major:-0}" -gt 22 ] || { [ "${major:-0}" -eq 22 ] && [ "${minor:-0}" -ge 22 ]; }; then
-        ok "engines.node ^22.22.0: SATISFIED"
-    elif [ "${major:-0}" -ge 20 ]; then
-        warn "engines.node ^22.22.0: not met ($NV) — TUI runs, npm install may fail"
-    else
-        bad "node $NV is below 20 — the TUI cannot run (needs the 'v' regex flag)"
-    fi
+    if [ "$NODE_RUNS" -eq 1 ]; then
+        RANGE="$(hi_pkg_engine "$SRC" node)"
+        [ -n "$RANGE" ] || RANGE="^22.22.0 || ^24.11.0 || >=26.0.0"
+        if hi_version_satisfies "$NV" "$RANGE"; then
+            ok "engines.node ($RANGE): SATISFIED"
+        else
+            bad "engines.node ($RANGE): NOT satisfied by $NV"
+        fi
 
-    if "$NODE_BIN" -e 'new RegExp("\\p{RGI_Emoji}","v")' >/dev/null 2>&1; then
-        ok "v-flag regex: SUPPORTED"
-    else
-        bad "v-flag regex: unsupported — the TUI bundle will not start"
-    fi
+        if "$NODE_BIN" -e 'new RegExp("\\p{RGI_Emoji}","v")' >/dev/null 2>&1; then
+            ok "v-flag regex: SUPPORTED"
+        else
+            bad "v-flag regex: unsupported — the TUI bundle will not start (needs Node >= 20)"
+        fi
 
-    HEAP="$("$NODE_BIN" -e 'console.log((require("v8").getHeapStatistics().heap_size_limit/1048576).toFixed(0))' 2>/dev/null)"
-    [ -n "$HEAP" ] && ok "default V8 heap limit: ${HEAP} MB (hermes requests 8192; clamp required)"
+        HEAP="$("$NODE_BIN" -e 'console.log((require("v8").getHeapStatistics().heap_size_limit/1048576).toFixed(0))' 2>/dev/null)"
+        [ -n "$HEAP" ] && ok "default V8 heap limit: ${HEAP} MB (hermes requests 8192; the 32-bit clamp is required)"
+    fi
 fi
 
 # --- npm --------------------------------------------------------------------
 sec "npm"
-NPM_BIN="$PREFIX/bin/npm"
-[ -x "$NPM_BIN" ] || NPM_BIN="$(command -v npm 2>/dev/null || true)"
-if [ -n "$NPM_BIN" ] && [ -n "${NODE_BIN:-}" ]; then
-    NPMV="$(PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" --version 2>/dev/null)"
-    if [ -n "$NPMV" ]; then
-        ok "npm: $NPMV"
-        # engines.npm is "<11.10.0 || >=11.17.0"
-        nmaj="${NPMV%%.*}"; nmin="$(echo "$NPMV" | cut -d. -f2)"
-        if [ "$nmaj" -lt 11 ] || [ "$nmaj" -ge 12 ] || { [ "$nmaj" -eq 11 ] && { [ "$nmin" -lt 10 ] || [ "$nmin" -ge 17 ]; }; }; then
-            ok "engines.npm <11.10.0 || >=11.17.0: SATISFIED"
+if [ "$NODE_RUNS" -eq 1 ]; then
+    NPM_BIN="$PREFIX/bin/npm"
+    [ -x "$NPM_BIN" ] || NPM_BIN="$(command -v npm 2>/dev/null || true)"
+    if [ -n "$NPM_BIN" ]; then
+        # run npm through the node we just validated
+        NPMV="$(PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" --version 2>/dev/null)"
+        if [ -n "$NPMV" ]; then
+            ok "npm: $NPMV"
+            RANGE="$(hi_pkg_engine "$SRC" npm)"
+            case "$RANGE" in
+                ""|*[A-Za-z]*)  # absent or not a range (newer upstream refuses npm)
+                    [ -n "$RANGE" ] && warn "engines.npm is not a version range: $RANGE"
+                    ;;
+                *)
+                    if hi_version_satisfies "$NPMV" "$RANGE"; then
+                        ok "engines.npm ($RANGE): SATISFIED"
+                    else
+                        warn "engines.npm ($RANGE): $NPMV is NOT satisfied (npm install would refuse)"
+                    fi
+                    ;;
+            esac
         else
-            warn "engines.npm: $NPMV is in the excluded 11.10-11.16 band"
+            warn "npm present but does not run with $NODE_BIN"
         fi
     else
-        warn "npm present but does not run"
+        warn "npm not found"
     fi
 else
-    warn "npm not found"
+    warn "npm check skipped — no working node"
 fi
 
 # --- hermes -----------------------------------------------------------------
@@ -101,11 +123,20 @@ else
     bad "no pyproject.toml at $SRC"
 fi
 
-VENV="$SRC/venv"
+VENV="${HERMES_VENV:-}"
+if [ -z "$VENV" ]; then
+    if [ -x "$SRC/venv/bin/python" ]; then
+        VENV="$SRC/venv"
+    elif [ -x "$HOME/hermes-agent/venv/bin/python" ]; then
+        VENV="$HOME/hermes-agent/venv"
+    else
+        VENV="$SRC/venv"
+    fi
+fi
 if [ -x "$VENV/bin/python" ]; then
-    ok "venv: $("$VENV/bin/python" --version 2>&1)"
+    ok "venv: $VENV ($("$VENV/bin/python" --version 2>&1))"
 else
-    bad "no venv at $VENV"
+    bad "no venv at $VENV (set HERMES_VENV if it lives elsewhere)"
 fi
 
 if [ -x "$VENV/bin/hermes" ]; then
@@ -128,23 +159,30 @@ if [ -x "$VENV/bin/python" ]; then
     # top-level module `anydoc`; hermes says so itself in tools/lazy_deps.py.
     if "$VENV/bin/python" - <<'PY'
 import sys
-mods = ["hermes_cli", "hermes_state", "tui_gateway", "openai", "cryptography",
-        "yaml", "psutil", "PIL", "pydantic", "anydoc"]
+hard = ["hermes_cli", "hermes_state", "tui_gateway", "openai", "cryptography",
+        "yaml", "psutil", "PIL", "pydantic"]
+optional = ["anydoc", "truststore", "defusedxml"]
 bad = []
-for m in mods:
+for m in hard:
     try:
         __import__(m)
         print(f"  [ok] {m}")
     except Exception as e:
         print(f"  [!!] {m}: {type(e).__name__}: {str(e)[:60]}")
         bad.append(m)
-print(f"  --- {len(mods) - len(bad)}/{len(mods)} importable")
+for m in optional:
+    try:
+        __import__(m)
+        print(f"  [ok] {m}")
+    except Exception:
+        print(f"  [--] {m}: not installed (optional on older hermes-agent)")
+print(f"  --- {len(hard) - len(bad)}/{len(hard)} required imports resolve")
 sys.exit(1 if bad else 0)
 PY
     then
-        ok "all core imports resolve"
+        ok "required imports resolve"
     else
-        bad "core import(s) failed -- see the [!!] lines above"
+        bad "required import(s) failed — see the [!!] lines above"
     fi
 else
     warn "skipped"
@@ -153,7 +191,7 @@ fi
 # this stack has a specific failure mode worth catching: a *successful* build
 # that loads the WRONG system libheif and dies on an undefined symbol.
 if [ -x "$VENV/bin/python" ]; then
-    ph="$("$VENV/bin/python" - <<'PY' 2>&1
+    ph_out="$("$VENV/bin/python" - <<'PY' 2>/dev/null
 try:
     import pillow_heif
 except ImportError:
@@ -166,11 +204,11 @@ else:
         print(f"BROKEN|{type(e).__name__}: {e}")
 PY
 )"
-    case "$ph" in
+    case "$ph_out" in
         OK*)
-            ok "pillow-heif $(printf '%s' "$ph" | cut -d'|' -f2) (libheif $(printf '%s' "$ph" | cut -d'|' -f3)) — HEIC decoding works" ;;
+            ok "pillow-heif $(printf '%s' "$ph_out" | cut -d'|' -f2) (libheif $(printf '%s' "$ph_out" | cut -d'|' -f3)) — HEIC decoding works" ;;
         BROKEN*)
-            bad "pillow-heif is installed but unusable: ${ph#BROKEN|}"
+            bad "pillow-heif is installed but unusable: ${ph_out#BROKEN|}"
             warn "  usually the wrong libheif is being loaded; re-run scripts/install-pillow-heif-i386.sh" ;;
         *)
             warn "pillow-heif ABSENT — HEIC images cannot be decoded (hermes runs otherwise)"
@@ -182,7 +220,7 @@ fi
 sec "32-bit heap clamp"
 LAUNCH="$SRC/hermes_cli/main_tui_launch.py"
 if [ -f "$LAUNCH" ]; then
-    if grep -q 'sys\.maxsize < 2 \*\* 32' "$LAUNCH"; then
+    if grep -Eq 'sys\.maxsize *< *2 *\*\* *32' "$LAUNCH"; then
         ok "patch applied in $LAUNCH"
     else
         bad "patch NOT applied — the TUI will abort with 'Reached heap limit'"
@@ -190,27 +228,33 @@ if [ -f "$LAUNCH" ]; then
 else
     warn "main_tui_launch.py not found (hermes layout changed?)"
 fi
-if [ -f "$HOME/hermes-tui" ]; then
-    ok "launcher: $HOME/hermes-tui"
+LAUNCHER="${HERMES_LAUNCHER:-}"
+if [ -z "$LAUNCHER" ]; then
+    for c in "$HOME/hermes-tui" "$HOME/.local/bin/hermes" /usr/local/bin/hermes; do
+        [ -x "$c" ] && LAUNCHER="$c" && break
+    done
+fi
+if [ -n "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then
+    ok "launcher: $LAUNCHER"
+    if grep -q 'max-old-space-size' "$LAUNCHER" 2>/dev/null; then
+        ok "launcher pins --max-old-space-size"
+    else
+        warn "launcher does not pin --max-old-space-size (the heap patch still applies)"
+    fi
 else
-    warn "no launcher at $HOME/hermes-tui (use provision script)"
+    warn "no launcher found (~/hermes-tui, ~/.local/bin/hermes, /usr/local/bin/hermes)"
 fi
 
 # --- TUI assets -------------------------------------------------------------
 sec "TUI assets"
+BUNDLED="$SRC/hermes_cli/tui_dist/entry.js"
 SRC_BUNDLE="$SRC/ui-tui/dist/entry.js"
-PRE_BUNDLE="$SRC/hermes_cli/tui_dist/entry.js"
-if [ -f "$SRC_BUNDLE" ]; then
+if [ -f "$BUNDLED" ]; then
+    ok "hermes_cli/tui_dist/entry.js ($(stat -c %s "$BUNDLED" 2>/dev/null || echo '?') bytes) — prebuilt, no npm needed"
+elif [ -f "$SRC_BUNDLE" ]; then
     ok "ui-tui/dist/entry.js ($(stat -c %s "$SRC_BUNDLE" 2>/dev/null || echo '?') bytes)"
-elif [ -f "$PRE_BUNDLE" ]; then
-    warn "only the prebuilt bundle exists (hermes_cli/tui_dist/entry.js)"
 else
-    bad "no TUI bundle — run: cd $SRC && npm install --workspace ui-tui"
-fi
-if [ -d "$SRC/node_modules/@esbuild/linux-ia32" ]; then
-    ok "@esbuild/linux-ia32 present (can rebuild from source)"
-else
-    warn "@esbuild/linux-ia32 missing — 'npm run build' may not work"
+    bad "no TUI bundle — copy dist/ui-tui-entry.js to hermes_cli/tui_dist/entry.js, or run: cd $SRC && npm install --workspace ui-tui && npm run build --workspace ui-tui"
 fi
 
 # --- config -----------------------------------------------------------------
@@ -219,9 +263,13 @@ sec "config"
 [ -f "$HOME/.hermes/config.yaml" ] && ok "config.yaml present" || warn "no config.yaml"
 [ -f "$HOME/.hermes/.env" ] && ok ".env present" || warn "no .env (add your API key)"
 if [ -f "$HOME/.hermes/config.yaml" ]; then
-    n="$(grep -cE '^\s*-\s' "$HOME/.hermes/config.yaml" 2>/dev/null)"
+    n="$(awk '
+        /^[A-Za-z_][A-Za-z0-9_]*:/ { in_ts = ($1 == "toolsets:") }
+        in_ts && /^[[:space:]]*-[[:space:]]/ { c++ }
+        END { print c + 0 }
+    ' "$HOME/.hermes/config.yaml" 2>/dev/null)"
     [ "${n:-0}" -gt 0 ] && ok "$n toolset entries in config.yaml" \
-                        || warn "config.yaml lists no toolsets — a typo yields 0 tools"
+                        || warn "config.yaml lists no toolsets — a typo silently yields 0 tools"
 fi
 
 # --- summary ----------------------------------------------------------------

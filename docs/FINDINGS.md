@@ -18,7 +18,7 @@ and `.npmrc` contains `engine-strict=true`, so these are enforced, not advisory.
 
 | Source | Result |
 |---|---|
-| nodejs.org `/dist/v*` | **404** for `node-v*-linux-x86.tar.gz` on every release checked (v10, v12, v18, v20, v22) |
+| nodejs.org `/dist/v*` | **404** for `node-v*-linux-x86.tar.gz` on every release checked (v10, v12, v18, v20, v22). Official linux-x86 tarballs existed up to v8 (`v8.17.0` → 200); they were dropped in v10 |
 | unofficial-builds.nodejs.org | **404** for `linux-x86` — the usual 32-bit lifeline does not exist |
 | Debian bookworm i386 | `nodejs 18.20.4` — below the floor |
 | Debian trixie i386 | `nodejs 20.19.2` — below the floor *and* needs GLIBC 2.38 |
@@ -134,8 +134,18 @@ space. The failure is immediate and confusing:
 FATAL ERROR: CALL_AND_RETRY_LAST Allocation failed - JavaScript heap out of memory
 ```
 
-Note it dies at **0.4 MB used** — that is the signature of a reservation failure,
-not a real out-of-memory.
+The shipped Node 22.22.0 build instead dies with
+
+```
+<--- Last few GCs --->
+
+<--- JS stacktrace --->
+
+Trace/breakpoint trap
+```
+
+(then SIGTRAP, exit non-zero). Both are the same failure: a reservation failure
+at ~0.4 MB used, not a real out-of-memory.
 
 ### The default ceiling is a function of installed RAM, not the Node version
 
@@ -205,7 +215,7 @@ working: hermes decodes HEIC and converts it to PNG.
 
 Every version in hermes' pinned range is sdist-only, so it must compile.
 
-### b) The libheif floor is above every Debian release
+### b) The libheif floor is above Debian bookworm
 
 - `pillow-heif >= 1.5` requires **libheif >= 1.23.1**
 - even `1.4.0` calls `heif_context_set_security_limits`, which does not exist
@@ -213,10 +223,12 @@ Every version in hermes' pinned range is sdist-only, so it must compile.
 
 | Release | libheif | verdict |
 |---|---|---|
-| bookworm (12) | 1.15.1 | too old |
-| trixie (13) | 1.19.8 | too old |
+| Debian bookworm (12) | 1.15.1 | too old |
+| Debian trixie (13) | 1.23.6 | **fine — used as-is** |
+| Alpine 3.25 | 1.23.7 | **fine — used as-is** |
 
-So libheif 1.23.0 must be built from source too.
+So on bookworm libheif 1.23.0 must be built from source (cached in `dist/`);
+trixie and Alpine 3.25 can just `apt/apk install libheif-dev`.
 
 ### c) pillow-heif ships a 32-bit LIGHT mode — and it is exactly right here
 
@@ -319,12 +331,29 @@ documents this itself in `tools/lazy_deps.py`:
 
 Any verification script must import `anydoc`, not `firecrawl_anydoc`.
 
+### f) The cached tarball shipped with dangling symlinks
+
+The first release of `dist/libheif-1.23.0-i386.tar.gz` contained
+
+```
+lib/libheif.so.1 -> libheif-1.23.0-i386/libheif.so.1.23.0
+lib/libheif.so   -> libheif-1.23.0-i386/libheif.so.1
+```
+
+i.e. the links were written relative to the tarball root instead of to `lib/`.
+After `cp -a lib/. /usr/local/lib/` both were dangling and the pillow-heif build
+died with `/bin/ld: cannot find -lheif`. The tarball is now repacked with
+`libheif.so.1 -> libheif.so.1.23.0` and `libheif.so -> libheif.so.1`; the
+installer additionally refuses to continue if `$PREFIX/lib/libheif.so` does not
+resolve. The binary is glibc-linked — on musl the distro libheif is used
+instead (see §11).
+
 ### Automation
 
 `scripts/install-pillow-heif-i386.sh` performs all of the above and
 `provision-hermes-i386.sh` calls it. A prebuilt libheif 1.23.0 is cached at
-`dist/libheif-1.23.0-i386.tar.gz` (~1 MB) so later machines skip the
-~10-15 minute source build.
+`dist/libheif-1.23.0-i386.tar.gz` (~1 MB) so Debian bookworm skips the
+~10-15 minute source build (trixie and Alpine 3.25 use the distro package).
 
 ## 8. Cosmetic: the TUI shows `0 tools · 0 skills` briefly
 
@@ -348,3 +377,58 @@ It resolves on its own to `19 tools · 54 skills` and stays there. Just wait.
 - **computer_use / image generation** — the `check_fn` probes return False.
 - **Large heaps** — the 700 MB clamp is a hard ceiling. Fine for normal use;
   long sessions or large pasted files may hit it.
+
+---
+
+## 10. Upstream moved: why the ref is pinned
+
+The kit targets **`v2026.9.24`** (`f97608f`, "chore: release v0.21.5 (2026.9.24)").
+Upstream after that dropped i386 support in several places. Verified on
+`main` of 2026-12-30 (`9e167f9`, pyproject 1.0.6) on a provisioned Debian 12
+i386 box and on the X60s (Alpine 3.25 i686):
+
+- `hermes_cli/pm/store.py:current_target()` maps only `arm64/aarch64` and
+  `x86_64/amd64/x64`; the TUI launch path reaches it and dies with
+  `RuntimeError: unsupported architecture: i686`.
+- `package.json` `engines.node` became `">=26"` and `engines.npm` is no longer
+  a version range — a `preinstall` hook refuses npm and requires `pnpm` from
+  `pm/lock.json` (`pnpm-workspace.yaml`).
+- `npm install --workspace ui-tui` fails with `No workspaces found`.
+- `pyproject.toml` marks every runtime dependency `python_version >= '3.14'`,
+  so on Debian 12 (3.11) / Alpine 3.23 (3.12) `pip install -e .` would install
+  zero dependencies.
+- `hermes_cli/main_tui_launch.py` grows a `source_build.py`/`pm` preflight that
+  needs Node package metadata (`installed_package("node")`), which also goes
+  through `current_target()`.
+
+`v2026.9.24` has none of that: npm workspaces, `engines.node "^22.22.0 ||
+^24.11.0 || >=26.0.0"`, the prebuilt-bundle fast path
+(`hermes_cli/tui_dist/entry.js` and `HERMES_TUI_DIR`), and
+`_resolve_tui_heap_mb()` at line 654 matching the patch context.
+
+To bump the pin later you would need (at minimum):
+
+1. a `current_target()` arm for i686 (e.g. `linux-ia32` / `linux-i686`) and
+   matching release artifacts — upstream publishes none;
+2. a TUI bundle built from the new sources (still architecture-independent JS —
+   build on amd64 with `npm install --workspace ui-tui && npm run build
+   --workspace ui-tui`, commit it to `dist/ui-tui-entry.js`);
+3. a re-check of `patches/0001-32bit-heap-clamp.patch` (the function moves) and
+   of the prebuilt-bundle fast path;
+4. a re-generated dependency list (automatic — the provision script reads the
+   pinned checkout's `pyproject.toml`).
+
+## 11. Alpine status
+
+- The prebuilt Node in `dist/` is glibc-only (`NEEDED libc.so.6`,
+  `ld-linux.so.2`); `install-node-i386.sh` refuses on musl with instructions.
+- The prebuilt libheif in `dist/` is glibc-only for the same reason;
+  `install-pillow-heif-i386.sh` uses `pkg-config libheif` on musl (Alpine 3.25
+  ships 1.23.7) and never touches the cache there.
+- Alpine 3.23 ships node 24.24.0 + **npm 11.11.0**, which is inside the
+  `engines.npm "<11.10.0 || >=11.17.0"` excluded band (11.10-11.16). This no
+  longer matters: the TUI is a prebuilt bundle and no npm command is run. It is
+  still reported by `verify-i386.sh`.
+- Alpine package names differ from Debian (`tiff-dev` not `libtiff-dev`,
+  `pkgconf` not `pkg-config`, plus `linux-headers`); the prerequisite hint in
+  `provision-hermes-i386.sh` prints the right list per distro.

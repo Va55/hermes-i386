@@ -3,8 +3,8 @@
 ## Where and how long
 
 Built on an 8-core / 31 GB RAM Debian 13 amd64 host, inside a **bookworm i386
-chroot** (so the output links against glibc 2.36 and therefore runs on the
-bookworm target).
+chroot**, so the output's GLIBC symbol ceiling is 2.34 and it therefore runs on
+bookworm (glibc 2.36) and newer.
 
 | | Node 20.20.2 | Node 22.22.0 |
 |---|---|---|

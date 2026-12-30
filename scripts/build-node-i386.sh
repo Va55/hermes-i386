@@ -42,6 +42,16 @@ else
     echo "--- reusing existing chroot (debian $(cat "${CHROOT}/etc/debian_version" 2>/dev/null)) ---"
 fi
 
+# unmount the bind mounts on exit so the chroot is left clean
+cleanup_mounts() {
+    for m in dev/pts dev sys proc; do
+        if mountpoint -q "${CHROOT}/${m}" 2>/dev/null; then
+            umount "${CHROOT}/${m}" 2>/dev/null || true
+        fi
+    done
+}
+trap cleanup_mounts EXIT
+
 for m in proc sys dev dev/pts; do
     mountpoint -q "${CHROOT}/${m}" 2>/dev/null || mount --bind "/${m}" "${CHROOT}/${m}" 2>/dev/null || true
 done
@@ -49,14 +59,18 @@ cp -f /etc/resolv.conf "${CHROOT}/etc/resolv.conf" 2>/dev/null || true
 
 # --- 2. fetch + configure ---------------------------------------------------
 echo
-echo "--- fetching source ---"
+echo "--- fetching source (verified against nodejs.org SHASUMS256.txt) ---"
 chroot "$CHROOT" /bin/bash -c "
 set -e
 cd /root
-[ -f node-v${NODE_VER}.tar.xz ] || curl -sL -o node-v${NODE_VER}.tar.xz \
-    https://nodejs.org/dist/v${NODE_VER}/node-v${NODE_VER}.tar.xz
+BASE=https://nodejs.org/dist/v${NODE_VER}
+if [ ! -f node-v${NODE_VER}.tar.xz ]; then
+    curl -fSL -o node-v${NODE_VER}.tar.xz \"\$BASE/node-v${NODE_VER}.tar.xz\"
+fi
+[ -f SHASUMS256.txt ] || curl -fSL -o SHASUMS256.txt \"\$BASE/SHASUMS256.txt\"
+grep \" node-v${NODE_VER}.tar.xz\$\" SHASUMS256.txt | sha256sum -c -
 [ -d node-v${NODE_VER} ] || tar xf node-v${NODE_VER}.tar.xz
-echo \"    source: \$(ls -la node-v${NODE_VER}.tar.xz | awk '{print \$5}') bytes\"
+echo \"    source: \$(ls -la node-v${NODE_VER}.tar.xz | awk '{print \$5}') bytes (sha256 verified)\"
 "
 
 echo
@@ -123,5 +137,8 @@ chroot "$CHROOT" /bin/bash -c "
 echo "    glibc ceiling : $(objdump -T "${CHROOT}${PREFIX}/bin/node" 2>/dev/null \
         | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -1)"
 echo "    artifact      : $ARTIFACT ($(stat -c %s "$ARTIFACT" 2>/dev/null || echo '?') bytes)"
+echo
+echo "  NOTE: after rebuilding, update dist/SHA256SUMS (make checksum) so the installers"
+echo "        accept the new tarball."
 echo
 echo "=== done ==="

@@ -7,13 +7,19 @@
 # this kit as a self-contained mirror on your own git server, a new machine
 # needs two things, and each fails with a different (and easily-misread) error:
 #
-#   1. the host's SSH host key pinned, or git dies with
+#   1. the host's SSH host key in known_hosts, or git dies with
 #          Host key verification failed
 #   2. an SSH key authorized on that host, or git dies with
 #          Permission denied (publickey)
 #
 # This script handles (1), creates a key for (2), and tells you exactly what to
 # paste on the git host to finish (2).
+#
+# HONESTY NOTE: ssh-keyscan is trust-on-first-use, not verification — it records
+# whatever key the host presents on an unauthenticated connection. On a LAN
+# mirror that is usually acceptable; on an untrusted network compare the key
+# against a fingerprint obtained out of band (ssh-keygen -lf), or pass a
+# pre-pinned known_hosts file instead.
 #
 set -uo pipefail
 
@@ -26,16 +32,17 @@ echo "hermes-i386 git access setup"
 echo "  target: $GIT_USER@$GIT_HOST:$GIT_PATH"
 echo
 
-# --- 1. pin the host key ----------------------------------------------------
-echo "=== host key ==="
+# --- 1. record the host key (trust-on-first-use) ----------------------------
+echo "=== host key (TOFU) ==="
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
 touch ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
 
 if ssh-keygen -F "$GIT_HOST" >/dev/null 2>&1; then
-    echo "  $GIT_HOST already pinned"
+    echo "  $GIT_HOST already in known_hosts"
 elif ssh-keyscan -H "$GIT_HOST" >> ~/.ssh/known_hosts 2>/dev/null \
      && ssh-keygen -F "$GIT_HOST" >/dev/null 2>&1; then
-    echo "  pinned $GIT_HOST"
+    echo "  recorded the key presented by $GIT_HOST (unverified — TOFU)"
+    echo "  fingerprint: $(ssh-keygen -F "$GIT_HOST" -l 2>/dev/null | head -1 | awk '{print $2, $4}')"
 else
     echo "  WARNING: could not fetch the host key for $GIT_HOST"
     echo "           (is it reachable? otherwise copy its /etc/ssh/ssh_host_*_key.pub)"

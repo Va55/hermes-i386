@@ -1,5 +1,5 @@
 #!/bin/bash
-# install-pillow-heif-i386.sh — get pillow-heif working on 32-bit Linux (Debian/Alpine).
+# install-pillow-heif-i386.sh — get pillow-heif (HEIC decoding) working on 32-bit Linux.
 #
 #   bash install-pillow-heif-i386.sh [VENV] [options]
 #
@@ -7,48 +7,40 @@
 #   --prefix DIR      libheif install prefix          (default: /usr/local)
 #   --libheif VER     libheif version to build        (default: 1.23.0)
 #   --pillow-heif VER pillow-heif version             (default: 1.4.0)
-#   --no-cache        ignore any prebuilt libheif in dist/
-#   --skip-build      assume libheif is already present
+#   --no-cache        ignore the prebuilt libheif in dist/
+#   --skip-build      assume libheif is already discoverable
 #
 # ---------------------------------------------------------------------------
 # Why this is not just `pip install pillow-heif`
 # ---------------------------------------------------------------------------
 #
 # 1. NO i686 WHEELS. PyPI's last i686 wheel is 0.12.0; every release from 1.3.0
-#    onward is sdist-only for 32-bit Linux.
+#    onward is sdist-only for 32-bit Linux, so it must compile.
 #
-# 2. THE libheif FLOOR. pillow-heif >= 1.5 requires libheif >= 1.23.1. Even
-#    1.4.0 needs more than Debian ships: it calls
-#    heif_context_set_security_limits, which does not exist before ~1.17.
-#        bookworm (12) libheif = 1.15.1   -> too old
-#        trixie   (13) libheif = 1.19.8   -> too old
-#    So libheif must be built from source.
+# 2. THE libheif FLOOR. pillow-heif >= 1.5 requires libheif >= 1.23.1; even
+#    1.4.0 calls heif_context_set_security_limits, which does not exist before
+#    ~1.17. What the distro ships:
+#        Debian bookworm (12)  libheif 1.15.1   -> TOO OLD (build from source)
+#        Debian trixie   (13)  libheif 1.23.6   -> fine, used as-is
+#        Alpine 3.25           libheif 1.23.7   -> fine, used as-is
+#    On Alpine (musl) the distro package is the ONLY option: the prebuilt
+#    libheif in dist/ is glibc-linked (NEEDED libc.so.6) and cannot load there.
 #
-# 3. LIGHT MODE exists for exactly this. pillow-heif ships
-#    libheif/build_libs.py, and it auto-detects 32-bit Python:
-#        PH_LIGHT_VERSION = sys.maxsize <= 2**32
-#    In light mode it skips x265 entirely (so **nasm is not needed**) and
-#    configures libheif with -DWITH_X265=OFF: decode-only, no HEVC encoder.
-#    That is sufficient for hermes, which only *decodes* HEIC and re-encodes to
-#    PNG through Pillow — it never writes HEIF.
+# 3. LIGHT MODE for the source build. pillow-heif ships libheif/build_libs.py,
+#    which picks light mode on 32-bit Python (or with PH_LIGHT_ACTION=1):
+#    -DWITH_X265=OFF, decode-only, no nasm needed. hermes only decodes HEIC.
 #
-# 4. THE RUNTIME TRAP. Even after a successful build the extension fails with
-#        undefined symbol: heif_camera_extrinsic_matrix_release
-#    /etc/ld.so.conf.d/i386-linux-gnu.conf (Debian) lists /lib/i386-linux-gnu
-#    BEFORE /usr/local/lib. On Alpine the same ordering issue exists in
-#    /etc/ld/musl-*.conf. The loader cache therefore prefers
-#    the system libheif.so.1 (1.15.1) over the freshly built 1.23.0.
-#    The fix is an rpath baked into the extension:
-#        LDFLAGS=-Wl,-rpath,<prefix>/lib
+# 4. THE RUNTIME TRAP. After a successful build the extension can still fail
+#    with `undefined symbol: heif_camera_extrinsic_matrix_release` because the
+#    loader prefers the system libheif over the fresh one. The fix is an rpath
+#    baked into the extension: LDFLAGS/LD_RUN_PATH = -Wl,-rpath,<prefix>/lib.
 #
 set -uo pipefail
 
-DISTRO="unknown"; LIBC="glibc"
-[ -f /etc/os-release ] && . /etc/os-release
-case "${ID:-}" in alpine) DISTRO="alpine" ;; esac
-ldd --version 2>&1 | grep -qi musl && LIBC="musl"
-
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/lib.sh"
+
+hi_detect_platform
 
 # Only treat $1 as the venv path if it is not an option.
 VENV=""
@@ -83,7 +75,23 @@ ok()   { printf '  + %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*" >&2; }
 die()  { printf '\n  FATAL: %s\n' "$*" >&2; exit 1; }
 
+# scratch dir (no predictable /tmp paths)
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# run a command as root only when needed
+as_root() {
+    if [ "$(id -u)" = "0" ]; then
+        "$@"
+    elif sudo -n true 2>/dev/null; then
+        sudo -n "$@"
+    else
+        die "need root (or passwordless sudo) for: $*"
+    fi
+}
+
 echo "install-pillow-heif-i386"
+echo "  platform    : ${DISTRO} / ${LIBC}"
 echo "  venv        : $VENV"
 echo "  prefix      : $PREFIX"
 echo "  libheif     : $LIBHEIF_VER"
@@ -104,7 +112,6 @@ done
 command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
     || { warn "need wget or curl (libheif download)"; missing=1; }
 
-# cmake >= 3.16.3 is required by build_libs.py
 if command -v cmake >/dev/null 2>&1; then
     cv="$(cmake --version | head -1 | awk '{print $3}')"
     if [ "$(printf '%s\n3.16.3\n' "$cv" | sort -V | head -1)" = "3.16.3" ]; then
@@ -114,22 +121,20 @@ if command -v cmake >/dev/null 2>&1; then
     fi
 fi
 
-# libde265 is what actually decodes HEVC; reuse the system one if present so
-# libheif does not rebuild it.
-# NOTE: do not pipe gcc into grep here. `set -o pipefail` would mark the
-# pipeline failed because gcc exits non-zero by design (the probe has no
-# main()), which produced a false "not found" for an installed libde265-dev.
+# libde265 is what actually decodes HEVC; reuse the system one if present.
+# (Do not pipe gcc into grep -q: it exits non-zero by design and pipefail would
+# turn that into a false "not found".)
 de265_out="$(gcc -lde265 -o /dev/null -x c /dev/null 2>&1 || true)"
 if printf '%s' "$de265_out" | grep -q "main"; then
     ok "libde265 present (libheif links it, no rebuild)"
 else
     warn "libde265-dev not found — libheif will build libde265 from source too"
     case "$DISTRO" in
-        alpine) warn "  install it to save time: sudo apk add --no-cache libde265" ;;
+        alpine) warn "  install it to save time: sudo apk add --no-cache libde265-dev" ;;
         *)      warn "  install it to save time: sudo apt-get install -y libde265-dev" ;;
     esac
 fi
-[ "$missing" -eq 0 ] || die "install the missing build tools first"
+[ "$missing" -eq 0 ] || die "install the missing build tools first (cmake pkg-config make gcc)"
 
 # --- 2. is a good enough libheif already there? -----------------------------
 need_build=1
@@ -148,76 +153,100 @@ fi
 
 # --- 3. obtain libheif ------------------------------------------------------
 if [ "$need_build" -eq 1 ]; then
+    if [ "$LIBC" = "musl" ]; then
+        # the cached tarball is glibc-linked; do not even try it here
+        cat >&2 <<EOF
+
+  FATAL: this system is musl and no pkg-config libheif >= $LIBHEIF_VER was found.
+         The prebuilt libheif in dist/ is glibc-linked (NEEDED libc.so.6) and
+         cannot load on Alpine. Install the distribution package instead:
+
+             sudo apk add --no-cache libheif-dev libde265-dev
+
+         (Alpine 3.25 ships libheif 1.23.7.) Then re-run this script.
+EOF
+        exit 1
+    fi
     CACHE="$HERE/../dist/libheif-${LIBHEIF_VER}-i386.tar.gz"
 
     if [ "$USE_CACHE" -eq 1 ] && [ -f "$CACHE" ]; then
         step "installing prebuilt libheif $LIBHEIF_VER from dist/"
         ok "cache: $CACHE ($(stat -c %s "$CACHE") bytes)"
-        TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-        tar xzf "$CACHE" -C "$TMP"
-        SRC="$(echo "$TMP"/libheif-*)"
-        [ -d "$SRC" ] || die "unexpected cache layout"
-        sudo mkdir -p "$PREFIX/lib" "$PREFIX/include"
-        sudo cp -a "$SRC/lib/." "$PREFIX/lib/"
-        sudo cp -a "$SRC/include/." "$PREFIX/include/"
+        hi_verify_sha256 "$CACHE" "$HERE/../dist/SHA256SUMS" || die "libheif cache failed checksum verification (pass --no-cache to build from source)"
+        tar xzf "$CACHE" -C "$WORK" || die "could not extract $CACHE"
+        SRC="$WORK/libheif-${LIBHEIF_VER}-i386"
+        [ -d "$SRC/lib" ] || die "unexpected cache layout"
+        as_root mkdir -p "$PREFIX/lib" "$PREFIX/include"
+        as_root cp -a "$SRC/lib/." "$PREFIX/lib/"
+        as_root cp -a "$SRC/include/." "$PREFIX/include/"
         # rewrite the pkg-config prefix if installing somewhere non-default
         if [ -f "$PREFIX/lib/pkgconfig/libheif.pc" ] && [ "$PREFIX" != "/usr/local" ]; then
-            sudo sed -i "s|^prefix=.*|prefix=$PREFIX|" "$PREFIX/lib/pkgconfig/libheif.pc"
+            as_root sed -i "s|^prefix=.*|prefix=$PREFIX|" "$PREFIX/lib/pkgconfig/libheif.pc"
             ok "rewrote libheif.pc prefix -> $PREFIX"
         fi
-        sudo ldconfig
+        as_root ldconfig 2>/dev/null || true
+        # the tarball used to contain dangling symlinks; refuse to continue if so
+        if [ ! -e "$PREFIX/lib/libheif.so" ]; then
+            die "$PREFIX/lib/libheif.so does not resolve (broken symlink in cache tarball)"
+        fi
         ok "installed from cache"
     else
         step "building libheif $LIBHEIF_VER from source"
         warn "this is the slow part: ~10-15 min on a Core Duo"
         [ -f "$CACHE" ] && warn "cache exists but --no-cache was given"
 
-        WORK="$(mktemp -d)"
-        trap 'rm -rf "$WORK"' EXIT
-        ok "work dir: $WORK"
-        "$PIP" download --no-deps --no-binary :all: "pillow-heif==$PH_VER" -d "$WORK" >/dev/null 2>&1 \
+        "$PIP" download --no-deps --no-binary :all: "pillow-heif==$PH_VER" -d "$WORK/dl" >/dev/null 2>&1 \
             || die "could not download the pillow-heif sdist"
-        tar xzf "$WORK"/pillow_heif-*.tar.gz -C "$WORK"
+        tar xzf "$WORK"/dl/pillow_heif-*.tar.gz -C "$WORK" \
+            || die "could not extract the pillow-heif sdist"
         BL="$WORK/pillow_heif-$PH_VER/libheif"
         [ -f "$BL/build_libs.py" ] || die "build_libs.py not found in the sdist"
 
-        # PH_LIGHT_ACTION forces light mode even if python is not 32-bit, so this
-        # is deterministic: no x265, no nasm, decode-only libheif.
-        BUILD_DIR="${BUILD_DIR:-/tmp/ph_build_stuff}"
-        sudo rm -rf "$BUILD_DIR/libheif"
-        ( cd "$BL" && sudo env \
-              INSTALL_DIR_LIBS="$PREFIX" \
-              BUILD_DIR="$BUILD_DIR" \
+        # Build unprivileged into $WORK/inst, then install with root only for the copy:
+        # do not execute a freshly downloaded build script as root.
+        mkdir -p "$WORK/inst" "$WORK/build"
+        ( cd "$BL" && env \
+              INSTALL_DIR_LIBS="$WORK/inst" \
+              BUILD_DIR="$WORK/build" \
               PH_LIGHT_ACTION=1 \
-              python3 build_libs.py ) 2>&1 | tail -5 | sed 's/^/    /'
-        sudo ldconfig
+              python3 build_libs.py ) > "$WORK/build.log" 2>&1 \
+            || { tail -15 "$WORK/build.log" | sed 's/^/    /'; die "libheif build failed (log above)"; }
+        [ -f "$WORK/inst/lib/libheif.so" ] || die "build produced no libheif in $WORK/inst/lib"
+        as_root mkdir -p "$PREFIX/lib" "$PREFIX/include"
+        as_root cp -a "$WORK/inst/lib/." "$PREFIX/lib/"
+        as_root cp -a "$WORK/inst/include/." "$PREFIX/include/"
+        as_root ldconfig 2>/dev/null || true
         ok "libheif $LIBHEIF_VER built and installed to $PREFIX"
     fi
 fi
 
-# --- 4. verify libheif is discoverable --------------------------------------
+# --- 4. verify libheif is discoverable and linkable --------------------------
 step "libheif visibility"
-if pkg-config --exists libheif 2>/dev/null; then
-    ok "pkg-config libheif: $(pkg-config --modversion libheif)"
-    ok "  cflags: $(pkg-config --cflags-only-I libheif)"
-    ok "  libs:   $(pkg-config --libs-only-L libheif)"
-else
-    die "pkg-config still cannot find libheif — check $PREFIX/lib/pkgconfig"
+pkg-config --exists libheif 2>/dev/null \
+    || die "pkg-config cannot find libheif — check $PREFIX/lib/pkgconfig (or LIBHEIF_PATH)"
+ok "pkg-config libheif: $(pkg-config --modversion libheif)"
+ok "  cflags: $(pkg-config --cflags-only-I libheif)"
+ok "  libs:   $(pkg-config --libs-only-L libheif)"
+if ! printf 'int main(void){return 0;}\n' | gcc -x c - -lheif -o "$WORK/linktest" > "$WORK/link.log" 2>&1; then
+    sed 's/^/    /' "$WORK/link.log"
+    die "cannot link -lheif — the library is present but ld cannot resolve it"
 fi
+ok "link test: -lheif resolves"
 
 # --- 5. build pillow-heif WITH an rpath -------------------------------------
 # The rpath is what makes the extension load OUR libheif rather than the system
-# one, independent of ld.so.conf ordering.
+# one, independent of ld.so.conf ordering. Both exports matter: plain shell
+# assignment is not inherited by pip.
 step "building pillow-heif $PH_VER (with rpath)"
 export LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib"
 export LD_RUN_PATH="$PREFIX/lib"
 ok "LDFLAGS=$LDFLAGS"
 if "$VENV/bin/pip" install --no-cache-dir --force-reinstall --no-deps \
-        "pillow-heif==$PH_VER" >/tmp/ph-install.log 2>&1; then
+        "pillow-heif==$PH_VER" > "$WORK/ph-install.log" 2>&1; then
     ok "installed"
 else
-    tail -20 /tmp/ph-install.log | sed 's/^/    /'
-    die "pillow-heif build failed (see /tmp/ph-install.log)"
+    tail -20 "$WORK/ph-install.log" | sed 's/^/    /'
+    die "pillow-heif build failed (see the output above)"
 fi
 
 # --- 6. functional verification ---------------------------------------------
