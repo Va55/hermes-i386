@@ -13,6 +13,8 @@
 #   PYTHON        Python 3.11-3.13 interpreter (default: auto-detect python3,
 #                 python3.13, python3.12, python3.11)
 #   HERMES_LAUNCHER launcher path (default: $HOME/hermes-tui)
+#   HERMES_VENDOR_SRC vendored source snapshot fallback
+#                  (default: ../vendor/hermes-agent-v2026.9.24)
 #   HERMES_TUI_DEV=1 install dist/ui-tui-entry.dev.js if present
 #   HERMES_REQUIREMENTS_LOCK hash-enforced requirements lock file
 #
@@ -30,6 +32,7 @@ REF="${HERMES_REF:-$HERMES_I386_REF}"
 HHOME="${HERMES_HOME:-$HOME/.hermes}"
 PREFIX="${PREFIX:-$HOME/node22}"
 LAUNCHER="${HERMES_LAUNCHER:-$HOME/hermes-tui}"
+VENDOR_SRC="${HERMES_VENDOR_SRC:-$HERE/../vendor/hermes-agent-v2026.9.24}"
 
 while [ "${#TARGET}" -gt 1 ] && [ "${TARGET%/}" != "$TARGET" ]; do TARGET="${TARGET%/}"; done
 while [ "${#PREFIX}" -gt 1 ] && [ "${PREFIX%/}" != "$PREFIX" ]; do PREFIX="${PREFIX%/}"; done
@@ -177,7 +180,12 @@ PY
 elif [ ! -e "$TARGET" ] || [ -z "$(ls -A "$TARGET" 2>/dev/null)" ]; then
     ok "cloning $REPO @ $REF (shallow)"
     if ! git clone --depth 1 --branch "$REF" "$REPO" "$TARGET" 2>"$WORK/clone.log"; then
-        if printf '%s' "$REF" | grep -Eq '^[0-9a-f]{7,40}$'; then
+        if [ "$REF" = "$HERMES_I386_REF" ] && [ -f "$VENDOR_SRC/pyproject.toml" ]; then
+            cat "$WORK/clone.log" >&2
+            warn "upstream clone failed; using vendored snapshot $VENDOR_SRC"
+            rm -rf "$TARGET"
+            cp -a "$VENDOR_SRC" "$TARGET" || { warn "could not copy vendored snapshot"; exit 1; }
+        elif printf '%s' "$REF" | grep -Eq '^[0-9a-f]{7,40}$'; then
             # commit SHA: --branch cannot take it
             rm -rf "$TARGET"
             ok "ref looks like a commit — init + fetch --depth 1"
@@ -189,8 +197,12 @@ elif [ ! -e "$TARGET" ] || [ -z "$(ls -A "$TARGET" 2>/dev/null)" ]; then
             cat "$WORK/clone.log" >&2; warn "clone of $REF failed"; exit 1
         fi
     fi
-    HEAD_SHA="$(git -C "$TARGET" rev-parse --short HEAD 2>/dev/null)"
-    ok "checked out $HEAD_SHA ($(git -C "$TARGET" describe --tags --always 2>/dev/null))"
+    if [ -d "$TARGET/.git" ]; then
+        HEAD_SHA="$(git -C "$TARGET" rev-parse --short HEAD 2>/dev/null)"
+        ok "checked out $HEAD_SHA ($(git -C "$TARGET" describe --tags --always 2>/dev/null))"
+    elif [ -f "$TARGET/.upstream-commit" ]; then
+        ok "using vendored snapshot $(sed -n '1p' "$TARGET/.upstream-commit" | tr -d '[:space:]')"
+    fi
 else
     warn "$TARGET exists and is not an empty directory (no .git, no pyproject.toml)"
     warn "move it aside or set HERMES_SRC to another path"
@@ -215,8 +227,18 @@ case "$REF" in
                         fi
                         ;;
                 esac
+            elif [ -f "$TARGET/.upstream-commit" ]; then
+                VCOMMIT="$(sed -n '1p' "$TARGET/.upstream-commit" | tr -d '[:space:]')"
+                if [ "$VCOMMIT" = "$HERMES_I386_COMMIT" ]; then
+                    ok "vendored source matches pinned commit ${HERMES_I386_COMMIT:0:12}"
+                elif [ "${HERMES_ALLOW_REF_MISMATCH:-0}" = "1" ]; then
+                    warn "vendored source commit ${VCOMMIT:-unknown} != pinned ${HERMES_I386_COMMIT} (allowed by HERMES_ALLOW_REF_MISMATCH=1)"
+                else
+                    warn "vendored source commit ${VCOMMIT:-unknown} does not match pinned ${HERMES_I386_COMMIT}"
+                    exit 1
+                fi
             else
-                warn "$TARGET has no .git — cannot verify it is the pinned commit ${HERMES_I386_COMMIT:0:12}"
+                warn "$TARGET has no .git or .upstream-commit — cannot verify it is the pinned commit ${HERMES_I386_COMMIT:0:12}"
             fi
         fi
         ;;

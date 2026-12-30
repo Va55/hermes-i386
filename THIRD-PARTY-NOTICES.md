@@ -29,3 +29,10 @@ others) under their respective licences. See the upstream hermes-agent LICENSE
 and package licences; the full bundled-package licence inventory is shipped in
 `dist/NOTICE-ui-tui.txt` and regenerated when the bundle is rebuilt (check it
 if dependencies change).
+
+## Vendored source (`vendor/hermes-agent-v2026.9.24/`)
+
+The pinned hermes-agent v2026.9.24 working tree is included for offline builds.
+hermes-agent is MIT-licensed; see `vendor/hermes-agent-v2026.9.24/LICENSE` and
+`vendor/README.md` for commit/tag provenance. It is unmodified upstream source
+apart from the `.upstream-commit` marker file.

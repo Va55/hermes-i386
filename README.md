@@ -181,6 +181,12 @@ If you need to rebuild Node from source (different version, different libc
 target, or you do not trust the prebuilt binary), see
 `scripts/build-node-i386.sh` and `docs/BUILD-NOTES.md`.
 
+The pinned hermes-agent source (`v2026.9.24`, `f97608f`, `v0.21.5`) is
+preserved in `vendor/hermes-agent-v2026.9.24/` with provenance in
+`vendor/README.md`. If the upstream clone fails, `provision-hermes-i386.sh`
+automatically falls back to that snapshot; it also accepts the marker there
+as commit verification.
+
 ---
 
 ## What the target machine ends up with

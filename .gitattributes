@@ -1,2 +1,3 @@
 *.tar.gz binary
 dist/ui-tui-entry.js linguist-generated=true -diff
+vendor/** linguist-vendored=true
