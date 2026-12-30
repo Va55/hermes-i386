@@ -108,6 +108,6 @@ the Node 22.22.0 source archive hash is also pinned in the script.
 
 | File | Size | Notes |
 |---|---|---|
-| `node22.22.0-i386.tar.gz` | ~43 MB | node + npm + npx + corepack, stripped |
+| `node22.22.0-i386.tar.gz` | ~42 MB | node + npm + npx + corepack + LICENSE, stripped |
 | Node 22 unstripped | 118 MB | |
 | Node 22 stripped | 103 MB | |
