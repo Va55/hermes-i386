@@ -36,7 +36,7 @@ apt-get install -y debootstrap
 
 debootstrap --arch=i386 --variant=minbase \
   --include=build-essential,python3,git,curl,ca-certificates,xz-utils,wget,pkg-config,file,binutils \
-  bookworm /srv/i386-bookworm http://deb.debian.org/debian
+  bookworm /srv/i386-bookworm https://deb.debian.org/debian
 
 for m in proc sys dev dev/pts; do
   mountpoint -q /srv/i386-bookworm/$m || mount --bind /$m /srv/i386-bookworm/$m
