@@ -160,8 +160,10 @@ if [ -x "$VENV/bin/python" ]; then
     if "$VENV/bin/python" - <<'PY'
 import sys
 hard = ["hermes_cli", "hermes_state", "tui_gateway", "openai", "cryptography",
-        "yaml", "psutil", "PIL", "pydantic"]
-optional = ["anydoc", "truststore", "defusedxml"]
+        "psutil", "PIL", "pydantic"]
+# hermes parses YAML through ruamel.yaml; pyyaml is a fallback / only pinned by
+# some refs, anydoc/truststore/defusedxml only by others. Warn, do not fail.
+optional = ["yaml", "anydoc", "truststore", "defusedxml"]
 bad = []
 for m in hard:
     try:
@@ -175,7 +177,7 @@ for m in optional:
         __import__(m)
         print(f"  [ok] {m}")
     except Exception:
-        print(f"  [--] {m}: not installed (optional on older hermes-agent)")
+        print(f"  [--] {m}: not installed (optional / ref-dependent)")
 print(f"  --- {len(hard) - len(bad)}/{len(hard)} required imports resolve")
 sys.exit(1 if bad else 0)
 PY
