@@ -130,9 +130,10 @@ the libheif source archive; the TUI bundle has `NOTICE-ui-tui.txt`.
 
 `requirements.lock` is the `pip --require-hashes` lock for the pinned
 hermes-agent core dependencies on i386 (sdists, pure-Python wheels and i686
-wheels). It was resolved/verified on Debian 12 i386 (Python 3.11) and Alpine
-3.23 i386 (Python 3.12); `provision-hermes-i386.sh` uses it automatically when
-present (`HERMES_REQUIREMENTS_LOCK` overrides the path).
+wheels). It was resolved/verified on Debian 12 i386 (Python 3.11), Alpine 3.23
+i386 (Python 3.12) and Alpine 3.25 i386 with a separately built Python 3.13;
+`provision-hermes-i386.sh` uses it automatically when present
+(`HERMES_REQUIREMENTS_LOCK` overrides the path).
 
 ## Checksums
 

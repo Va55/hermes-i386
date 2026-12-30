@@ -144,7 +144,7 @@ echo "  pillow-heif : $PH_VER"
 # --- 1. preconditions -------------------------------------------------------
 step "preconditions"
 missing=0
-for t in cmake pkg-config make gcc python3; do
+for t in cmake pkg-config make gcc; do
     if command -v "$t" >/dev/null 2>&1; then
         ok "$t"
     else
@@ -185,7 +185,7 @@ has_libde265_runtime() {
 }
 libde265_rt=0
 has_libde265_runtime && libde265_rt=1
-[ "$missing" -eq 0 ] || die "install the missing build tools first (cmake pkg-config make gcc python3)"
+[ "$missing" -eq 0 ] || die "install the missing build tools first (cmake pkg-config make gcc)"
 
 # --- 2. is a good enough libheif already there? -----------------------------
 need_build=1

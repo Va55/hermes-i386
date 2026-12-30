@@ -21,9 +21,10 @@ The scripts auto-detect the distro/libc and adapt accordingly.
 > target at all: the TUI ships as a prebuilt bundle.
 >
 > **Python ceiling on Alpine 3.25.** The pinned hermes-agent
-> `requires-python = ">=3.11,<3.14"`; Alpine 3.25's default Python is 3.14, so
-> `provision-hermes-i386.sh` now refuses it with a clear message. Use Alpine
-> 3.23 (Python 3.12) or provide a Python 3.11–3.13 interpreter for the kit.
+> `requires-python = ">=3.11,<3.14"`; Alpine 3.25's default Python is 3.14.
+> Put a Python 3.13/3.12 interpreter on `PATH` as `python3.13` (or pass
+> `PYTHON=/opt/python3.13/bin/python3.13`) and the kit auto-selects it; Alpine
+> 3.23 with its default Python 3.12 needs no extra step.
 
 ---
 
@@ -113,6 +114,24 @@ sudo apk add --no-cache python3 python3-dev build-base linux-headers \
 make all          # node step is skipped on musl; system node is used
 ```
 
+On Alpine 3.25, also provide Python 3.13/3.12 (the distro default is 3.14 and
+the pinned hermes-agent requires `>=3.11,<3.14`). Build Python 3.13 into
+`/opt/python3.13`, then either link `/usr/local/bin/python3.13` so the kit
+auto-detects it or pass `PYTHON=`:
+
+```sh
+sudo apk add --no-cache build-base openssl-dev libffi-dev zlib-dev bzip2-dev \
+     xz-dev sqlite-dev readline-dev ncurses-dev util-linux-dev gdbm-dev
+curl -fsSLO https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tgz
+echo '99dbc847fb6a3fb26358370fb4c591215864116ebb584f2b89ab0b74c51dfa2a  Python-3.13.18.tgz' | sha256sum -c -
+tar xzf Python-3.13.18.tgz && cd Python-3.13.18
+./configure --prefix=/opt/python3.13 --with-ensurepip=install
+make -j"$(nproc)" && sudo make install
+sudo ln -sf /opt/python3.13/bin/python3.13 /usr/local/bin/python3.13
+cd - && make all        # auto-detects python3.13
+# or: PYTHON=/opt/python3.13/bin/python3.13 make all
+```
+
 (`rust cargo` from apk is required on Alpine: rustup has no
 `i686-unknown-linux-musl` target, so pip's automatic Rust bootstrap — used for
 cryptography / pydantic-core / firecrawl-anydoc — cannot work there.)
@@ -144,9 +163,11 @@ It exits non-zero on hard failures, so it is safe to use as a gate.
 - A real 32-bit x86 host (`i386`/`i686`, `getconf LONG_BIT=32`). The scripts
   refuse to run on amd64/other hosts unless `HERMES_I386_ALLOW_NON_I386=1` is set.
   `patch` is required for the mandatory heap clamp.
-- Python `>=3.11,<3.14` (the pinned pyproject's `requires-python`). Hashed
-  dependencies for i386 are in `dist/requirements.lock` (used automatically when
-  present, with `pip --require-hashes`).
+- Python `>=3.11,<3.14` (the pinned pyproject's `requires-python`). The kit
+  auto-detects a compatible `python3`/`python3.13`/`python3.12`/`python3.11`, or
+  accepts `PYTHON=/path/to/python`. Hashed dependencies for i386 are in
+  `dist/requirements.lock` (used automatically when present, with
+  `pip --require-hashes`).
 - The prebuilt Node/libheif are built with SSE2 enabled, so the CPU must support SSE2
   (any Pentium 4 / Core / later x86; not Geode/Pentium III).
 - ~2.5 GB free disk on the target (`HERMES_MIN_FREE_MB` overrides; the check runs
@@ -212,8 +233,11 @@ target, or you do not trust the prebuilt binary), see
    `HERMES_TUI_DEV=1`.
 
 4. **Dependencies are generated from the pinned checkout's `pyproject.toml`**
-   (markers evaluated as if on Python 3.14 on this platform). No hand-maintained
-   pin list to drift. `pillow-heif` is excluded there and handled separately.
+   (PEP 508 markers evaluated with the actual venv interpreter/platform
+   environment; `HERMES_MARKER_PYTHON_VERSION` overrides only if needed). No
+   hand-maintained pin list to drift; `dist/requirements.lock` provides
+   `--require-hashes` enforcement. `pillow-heif` is excluded and handled
+   separately.
 
 5. **`pillow-heif` needs a new enough libheif.** There are no i686 wheels for
    any pillow-heif in the pinned range. libheif 1.23.x is required:

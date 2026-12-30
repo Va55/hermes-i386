@@ -10,6 +10,8 @@
 #   HERMES_REF    branch/tag to check out when cloning (default: pinned v2026.9.24)
 #   HERMES_HOME   config directory (default: $HOME/.hermes)
 #   PREFIX        Node prefix to put first on PATH (default: $HOME/node22)
+#   PYTHON        Python 3.11-3.13 interpreter (default: auto-detect python3,
+#                 python3.13, python3.12, python3.11)
 #   HERMES_LAUNCHER launcher path (default: $HOME/hermes-tui)
 #   HERMES_TUI_DEV=1 install dist/ui-tui-entry.dev.js if present
 #   HERMES_REQUIREMENTS_LOCK hash-enforced requirements lock file
@@ -61,17 +63,33 @@ say "preconditions"
 echo "  platform: ${DISTRO} / ${LIBC}"
 
 fail=0
-for c in python3 git node patch; do
+for c in git node patch; do
     if command -v "$c" >/dev/null 2>&1; then
         ok "$c: $(command -v "$c")"
     else
         warn "$c: MISSING"; fail=1
     fi
 done
-if python3 -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
-    ok "python3 $(python3 -c 'import platform; print(platform.python_version())' 2>/dev/null)"
+PY_BIN="${PYTHON:-}"
+if [ -n "$PY_BIN" ]; then
+    if command -v "$PY_BIN" >/dev/null 2>&1 || [ -x "$PY_BIN" ]; then
+        ok "PYTHON override: $PY_BIN"
+    else
+        warn "PYTHON=$PY_BIN: not found"; fail=1
+    fi
 else
-    warn "python3 >= 3.11,<3.14 is required by the pinned pyproject.toml (found $(python3 --version 2>&1))"; fail=1
+    for cand in python3 python3.13 python3.12 python3.11; do
+        if command -v "$cand" >/dev/null 2>&1 \
+            && "$cand" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+            PY_BIN="$(command -v "$cand")"
+            break
+        fi
+    done
+fi
+if [ -n "$PY_BIN" ] && "$PY_BIN" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+    ok "python: $PY_BIN ($("$PY_BIN" -c 'import platform; print(platform.python_version())' 2>/dev/null))"
+else
+    warn "Python >= 3.11,<3.14 is required by the pinned pyproject.toml (found ${PY_BIN:-$(python3 --version 2>&1 || true)})"; fail=1
 fi
 # npm is only needed for the fallback TUI build (the kit ships a prebuilt bundle)
 if command -v npm >/dev/null 2>&1; then
@@ -92,6 +110,12 @@ if [ "$fail" -ne 0 ]; then
             echo
             echo "  (rust+cargo from apk: rustup has no i686-unknown-linux-musl target, so the"
             echo "   pip/maturin Rust bootstrap cannot build cryptography/pydantic-core on Alpine)"
+            if [ "$DISTRO" = "alpine" ]; then
+                echo
+                echo "  Alpine 3.25 ships Python 3.14, which is outside the pinned"
+                echo "  requires-python (>=3.11,<3.14). Install Python 3.13/3.12 separately"
+                echo "  and re-run with PYTHON=/path/to/python3.13 (or put python3.13 on PATH)."
+            fi
             ;;
         *)
             echo "Install the missing tools first (Debian):"
@@ -119,9 +143,9 @@ fi
 ok "node $NODE_VER (need >= 20 for the 'v' regex flag)"
 
 # python3-venv present? (importing venv alone is not enough on Debian — ensurepip is split)
-if ! python3 -c 'import venv, ensurepip' 2>/dev/null; then
+if ! "$PY_BIN" -c 'import venv, ensurepip' 2>/dev/null; then
     case "$DISTRO" in
-        alpine) warn "python3-venv is missing: sudo apk add --no-cache python3" ;;
+        alpine) warn "$PY_BIN lacks venv/ensurepip; install Python with ensurepip enabled" ;;
         *)      warn "python3-venv is missing: sudo apt-get install -y python3-venv" ;;
     esac
     exit 1
@@ -139,7 +163,7 @@ say "source"
 if [ -d "$TARGET/.git" ] || [ -f "$TARGET/pyproject.toml" ]; then
     ok "using existing checkout: $TARGET"
     if [ -f "$TARGET/pyproject.toml" ]; then
-        V="$(python3 - "$TARGET" <<'PY'
+        V="$("$PY_BIN" - "$TARGET" <<'PY'
 import sys, re
 try:
     import tomllib
@@ -210,11 +234,15 @@ fi
 
 # --- 2. venv ----------------------------------------------------------------
 say "venv"
-if [ ! -x "$VENV/bin/python" ]; then
-    python3 -m venv "$VENV" || { warn "venv creation failed"; exit 1; }
-    ok "created $VENV"
+if [ -x "$VENV/bin/python" ]; then
+    if ! "$VENV/bin/python" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+        warn "existing venv uses unsupported Python ($("$VENV/bin/python" --version 2>&1)); remove $VENV or point PYTHON at a matching 3.11-3.13 interpreter"
+        exit 1
+    fi
+    ok "reusing $VENV ($("$VENV/bin/python" --version 2>&1))"
 else
-    ok "reusing $VENV"
+    "$PY_BIN" -m venv "$VENV" || { warn "venv creation failed"; exit 1; }
+    ok "created $VENV ($("$VENV/bin/python" --version 2>&1))"
 fi
 "$VENV/bin/pip" install -q --upgrade pip setuptools wheel || { warn "pip/setuptools/wheel upgrade failed"; exit 1; }
 "$VENV/bin/pip" install -q packaging || { warn "could not install packaging"; exit 1; }   # used below to evaluate PEP 508 markers

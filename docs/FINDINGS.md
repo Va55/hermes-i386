@@ -384,7 +384,8 @@ It resolves on its own to `19 tools · 54 skills` and stays there. Just wait.
 
 The kit targets **`v2026.9.24`** (`f97608f`, "chore: release v0.21.5 (2026.9.24)").
 Upstream after that dropped i386 support in several places. Verified on
-`main` of 2026-12-30 (`9e167f9`, pyproject 1.0.6) on a provisioned Debian 12
+`main` of 2026-12-30 (`8681d90`, pyproject 1.0.6; also checked release
+`v1.1.2` `d8778557`) on a provisioned Debian 12
 i386 box and on the X60s (Alpine 3.25 i686):
 
 - `hermes_cli/pm/store.py:current_target()` maps only `arm64/aarch64` and
@@ -422,8 +423,13 @@ To bump the pin later you would need (at minimum):
 
 - **Python 3.14 on Alpine 3.25 is outside the pinned range**:
   `hermes-agent v2026.9.24` declares `requires-python = ">=3.11,<3.14"`.
-  `provision-hermes-i386.sh` enforces that bound; use Alpine 3.23 (Python 3.12)
-  or another Python 3.11–3.13 interpreter for Alpine 3.25.
+  `provision-hermes-i386.sh` enforces that bound, auto-selects `python3.13` /
+  `python3.12` / `python3.11` when present (or honors `PYTHON=/path`), and
+  refuses Alpine 3.25's default Python 3.14. Building Python 3.13 into
+  `/opt/python3.13` (recipe in README) makes Alpine 3.25 work unchanged.
+  Validated on the Alpine 3.25.1 i686 box with Python 3.13.18: provision rc=0,
+  `make all` rc=0, verify 23 passed / 0 failed, pillow-heif 1.4.0 against
+  libheif 1.23.7, TUI bundle starts under Node 26.15.1.
 
 - The prebuilt Node in `dist/` is glibc-only (`NEEDED libc.so.6`,
   `ld-linux.so.2`); `install-node-i386.sh` refuses on musl with instructions.
